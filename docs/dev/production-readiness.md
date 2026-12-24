@@ -3,15 +3,13 @@
 This page is the release gate for putting `daer` in front of real traffic. It is not a
 feature list. A build that passes unit tests is not automatically a production build.
 
-> **Decision on 2026-12-24 — hold general deployment.** Use the current
-> 0.1.9 working tree for isolated staging. The assessment covers uncommitted
-> changes based on `e87cddf`. Recheck the final release commit on its target host.
+> **Decision on 2026-12-24 — hold general deployment.** Use 0.1.10
+> for isolated staging. Recheck the final release commit on its target host.
 
 ## Evidence for this candidate
 
-The workspace still reports `0.1.9`. The existing `v0.1.9` tag points to an
-earlier commit. Use a new version and matching changelog section before tagging
-this work. The x86_64 checks use a disposable Debian 6.12.117 guest with BTF.
+The assessment covers the changes committed in `670a375` before the
+0.1.10 version bump. The x86_64 checks use a disposable Debian 6.12.117 guest with BTF.
 The Clang 15 and second-kernel observations below predate the latest
 changes and need fresh runs for their respective targets.
 
