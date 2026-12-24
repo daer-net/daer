@@ -26,18 +26,18 @@
 //!   something it does not have to.
 
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
-use bytes::BytesMut;
+use bytes::{Buf, Bytes};
 use netune::{Transport, WsMessage, WsStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A byte stream over WebSocket binary frames.
 pub struct WsByteStream<S> {
-    inner: WsStream<S>,
+    inner: FrameIo<S>,
     /// Bytes of the current inbound message that the caller has not consumed yet.
-    read_buf: BytesMut,
-    /// Set once the peer closed the WebSocket.
+    read_buf: Bytes,
+    /// Set when either endpoint initiates close.
     closed: bool,
 }
 
@@ -55,20 +55,56 @@ impl<S> WsByteStream<S> {
     #[must_use]
     pub(crate) fn new(inner: WsStream<S>) -> Self {
         Self {
-            inner,
-            read_buf: BytesMut::new(),
+            inner: FrameIo::Idle(Box::new(inner)),
+            read_buf: Bytes::new(),
             closed: false,
         }
     }
 }
 
-impl<S: Transport> Transport for WsByteStream<S> {
-    // `WsStream` keeps its inner transport private and offers no tap accessor, so this
-    // adapter cannot forward the socket position. Reporting `None` is the honest answer:
-    // a trace above the upgrade has no byte timeline to claim.
+type PendingSend<S> =
+    Pin<Box<dyn Future<Output = Result<Box<WsStream<S>>, netune::NetError>> + Send>>;
+
+// WsStream retains unsent bytes on cancellation. Polling a fresh send would
+// append a second frame. Keep the operation that owns the stream until it finishes.
+enum FrameIo<S> {
+    Idle(Box<WsStream<S>>),
+    Sending(PendingSend<S>),
+    Failed,
 }
 
-impl<S: Transport> AsyncRead for WsByteStream<S> {
+impl<S: Transport + 'static> FrameIo<S> {
+    fn poll_idle(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<&mut WsStream<S>>> {
+        if let Self::Sending(send) = self {
+            match ready!(send.as_mut().poll(cx)) {
+                Ok(stream) => *self = Self::Idle(stream),
+                Err(error) => {
+                    *self = Self::Failed;
+                    return Poll::Ready(Err(std::io::Error::other(error)));
+                }
+            }
+        }
+        match self {
+            Self::Idle(stream) => Poll::Ready(Ok(stream)),
+            _ => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+
+    fn start_send(&mut self, message: WsMessage) -> std::io::Result<()> {
+        let Self::Idle(mut stream) = std::mem::replace(self, Self::Failed) else {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        };
+        *self = Self::Sending(Box::pin(async move {
+            stream.send(message).await?;
+            Ok(stream)
+        }));
+        Ok(())
+    }
+}
+
+impl<S: Transport + 'static> Transport for WsByteStream<S> {}
+
+impl<S: Transport + 'static> AsyncRead for WsByteStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -79,7 +115,7 @@ impl<S: Transport> AsyncRead for WsByteStream<S> {
             if !this.read_buf.is_empty() {
                 let take = this.read_buf.len().min(buf.remaining());
                 buf.put_slice(&this.read_buf[..take]);
-                let _ = this.read_buf.split_to(take);
+                this.read_buf.advance(take);
                 return Poll::Ready(Ok(()));
             }
             if buf.remaining() == 0 {
@@ -92,7 +128,8 @@ impl<S: Transport> AsyncRead for WsByteStream<S> {
             // `receive` is `async`; poll it as a future so the read stays cancel-safe. A
             // message that has been decoded into `read_buf` is never lost: the buffer is
             // checked first on every entry to this loop.
-            let mut future = Box::pin(this.inner.receive());
+            let stream = ready!(this.inner.poll_idle(cx))?;
+            let mut future = std::pin::pin!(stream.receive());
             match future.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
@@ -106,7 +143,7 @@ impl<S: Transport> AsyncRead for WsByteStream<S> {
                 }
                 Poll::Ready(Ok(Some(message))) => match message {
                     WsMessage::Binary(payload) => {
-                        this.read_buf.extend_from_slice(&payload);
+                        this.read_buf = payload;
                     }
                     // A proxy transport carries binary only. A text message on this stream
                     // is the peer speaking a different protocol — reporting it is better
@@ -134,49 +171,48 @@ impl<S: Transport> AsyncRead for WsByteStream<S> {
     }
 }
 
-impl<S: Transport> AsyncWrite for WsByteStream<S> {
+impl<S: Transport + 'static> AsyncWrite for WsByteStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let mut future = Box::pin(this.inner.send_binary(buf.to_vec()));
-        match future.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(std::io::Error::other(format!(
-                "WebSocket write failed: {error}"
-            )))),
-            // The report is about the caller's bytes: a caller that asked to write 100 bytes
-            // must be told 100, or it retries the remainder of a frame that has already gone
-            // out and the peer sees it twice.
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+        ready!(this.inner.poll_idle(cx))?;
+        if this.closed {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
         }
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        this.inner
+            .start_send(WsMessage::Binary(Bytes::copy_from_slice(buf)))?;
+        // One buffered frame is accepted. Flush, read or the next write drives
+        // its remaining bytes before another message can enter the codec.
+        if let Poll::Ready(result) = this.inner.poll_idle(cx) {
+            result?;
+        }
+        Poll::Ready(Ok(buf.len()))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        // `WsStream::send` already writes and flushes the underlying socket, so there is
-        // nothing buffered to push. Reporting readiness without a syscall is the honest
-        // answer: a flush that wrote nothing is a successful flush.
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.get_mut().inner.poll_idle(cx).map_ok(|_| ())
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        // A close frame: `WsStream::close` completes the handshake, which is what stops a node
-        // from logging a truncated session.
-        let mut future = Box::pin(
+        ready!(this.inner.poll_idle(cx))?;
+        if !this.closed {
             this.inner
-                .close(netune::CloseCode::NORMAL, "the proxy session ended"),
-        );
-        future
-            .as_mut()
-            .poll(cx)
-            .map_err(|error| std::io::Error::other(format!("WebSocket close failed: {error}")))
+                .start_send(WsMessage::Close(Some(netune::CloseReason::new(
+                    netune::CloseCode::NORMAL,
+                    "the proxy session ended",
+                ))))?;
+            this.closed = true;
+        }
+        this.inner.poll_idle(cx).map_ok(|_| ())
     }
 }
-
-use std::future::Future as _;
 
 #[cfg(test)]
 mod tests {
@@ -192,5 +228,73 @@ mod tests {
     #[test]
     fn a_byte_stream_over_websocket_is_a_transport() {
         _assert_transport::<WsByteStream<Box<dyn Transport>>>();
+    }
+
+    #[tokio::test]
+    async fn backpressure_cannot_duplicate_a_binary_frame_or_truncate_close() {
+        use netune_ws::{FrameDecoder, Opcode, Role};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Even the mask does not fit. Each send must survive multiple polls.
+        let (client, mut peer) = tokio::io::duplex(2);
+        let mut stream = WsByteStream::new(WsStream::new(
+            netune::Untapped(client),
+            bytes::BytesMut::new(),
+            None,
+            netune::WsLimits::default(),
+        ));
+        let send = async move {
+            stream.write_all(b"first").await.expect("first");
+            stream.write_all(b"second").await.expect("second");
+            stream.flush().await.expect("flush");
+            stream.shutdown().await.expect("close");
+            stream.shutdown().await.expect("idempotent close");
+        };
+        let mut wire = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (_, read) = tokio::join!(send, peer.read_to_end(&mut wire));
+            read.expect("read frames");
+        })
+        .await
+        .expect("writes must make progress");
+        let mut wire = bytes::BytesMut::from(&wire[..]);
+        for expected in [b"first".as_slice(), b"second"] {
+            let frame = FrameDecoder::decode(&mut wire, Role::Server, 128)
+                .expect("valid frame")
+                .expect("complete frame");
+            assert_eq!(frame.opcode, Opcode::Binary);
+            assert_eq!(frame.payload, expected);
+        }
+        let close = FrameDecoder::decode(&mut wire, Role::Server, 128)
+            .expect("valid close")
+            .expect("complete close");
+        assert_eq!(close.opcode, Opcode::Close);
+        assert!(wire.is_empty(), "unexpected extra frame bytes");
+    }
+
+    #[tokio::test]
+    async fn flush_reports_a_peer_lost_mid_frame_and_prevents_reuse() {
+        use tokio::io::AsyncWriteExt;
+        let (client, peer) = tokio::io::duplex(2);
+        let mut stream = WsByteStream::new(WsStream::new(
+            netune::Untapped(client),
+            bytes::BytesMut::new(),
+            None,
+            netune::WsLimits::default(),
+        ));
+        stream
+            .write_all(b"partial")
+            .await
+            .expect("one frame accepted");
+        drop(peer);
+        assert!(stream.flush().await.is_err());
+        assert_eq!(
+            stream
+                .write(b"retry")
+                .await
+                .expect_err("broken stream")
+                .kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
     }
 }

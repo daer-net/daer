@@ -14,7 +14,7 @@
 //! is the mechanism that makes "single source" true; without it this is a convention.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// The parsed `abi.toml`.
 ///
@@ -705,12 +705,9 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
 
     let c_text = abi.render_c();
     let c_assert_text = abi.render_c_assertions();
-    let rust_text = abi.render_rust();
+    let rust_text = format_rust_text(&abi.render_rust())?;
 
     if check {
-        // The Rust side is compared in its *formatted* form, because that is what `write`
-        // commits: `cargo fmt --all` would otherwise report a false drift after every run.
-        let rust_text = format_rust_text(&rust_text)?;
         let mut drifted = Vec::new();
         for (path, generated) in [
             (&c_path, &c_text),
@@ -737,10 +734,9 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    write(&c_path, &c_text)?;
-    write(&c_assert_path, &c_assert_text)?;
-    write(&rust_path, &rust_text)?;
-    rustfmt_file(&rust_path)?;
+    crate::write_generated(&c_path, &c_text)?;
+    crate::write_generated(&c_assert_path, &c_assert_text)?;
+    crate::write_generated(&rust_path, &rust_text)?;
     println!(
         "wrote {}, {} and {}",
         c_path.display(),
@@ -750,41 +746,7 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn write(path: &PathBuf, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
-    }
-    std::fs::write(path, text)
-        .map_err(|error| format!("failed to write {}: {error}", path.display()))
-}
-
-/// Runs `rustfmt` over a generated Rust file.
-///
-/// Without this, `cargo fmt --all` reformats the generated module and the next
-/// `abi --check` reports drift nobody introduced — a false positive that would train people
-/// to ignore the check. Formatting here means the committed file is already in the form
-/// `cargo fmt` produces, so the check only fires on a real disagreement.
-fn rustfmt_file(path: &PathBuf) -> Result<(), String> {
-    let status = std::process::Command::new("rustfmt")
-        .arg("--edition")
-        .arg("2024")
-        .arg(path)
-        .status();
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("rustfmt failed on {}: {status}", path.display())),
-        Err(error) => Err(format!(
-            "could not run rustfmt on {}: {error}. The generated module was written but is \
-             not formatted; install rustfmt and rerun `cargo xtask abi`.",
-            path.display()
-        )),
-    }
-}
-
-/// Formats Rust source text through `rustfmt` and returns the result.
-///
-/// Used by `--check` so the comparison sees the same bytes `write` would commit.
+/// Format once in memory for both generation and drift checks.
 fn format_rust_text(text: &str) -> Result<String, String> {
     use std::io::Write as _;
 

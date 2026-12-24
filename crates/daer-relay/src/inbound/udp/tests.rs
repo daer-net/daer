@@ -196,7 +196,7 @@ fn decoded(control: &mut [u8]) -> Option<SocketAddr> {
     header.msg_control = control.as_mut_ptr().cast();
     header.msg_controllen = control.len() as _;
     // SAFETY: `header` describes `control`, which is live for this call.
-    unsafe { original_destination(&header) }
+    unsafe { ancillary(&header).0 }
 }
 
 #[test]

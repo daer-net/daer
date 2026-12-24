@@ -1,43 +1,106 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Exact event counters.
-//!
-//! A `warn`/`error` event is sampled in the log and exact in the counter. The catalog declares
-//! the counter name; this module is the process-wide sink the event macro increments. It is a
-//! `Mutex<BTreeMap>` rather than a generated atomic table because only failure events have a
-//! counter and their volume is bounded by the rate-limit policy; the per-flow `debug` path
-//! never touches it.
-
-use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+//! Catalog counters and per-group log budgets. Only catalog strings allocate state.
+//! No lock is held across field formatting or subscriber callbacks.
 
 use crate::EventCode;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
-fn counters() -> &'static Mutex<BTreeMap<&'static str, u64>> {
-    static COUNTERS: OnceLock<Mutex<BTreeMap<&'static str, u64>>> = OnceLock::new();
-    COUNTERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+const BURST: usize = 16;
+
+#[derive(Default)]
+struct Window {
+    start: Option<Instant>,
+    used: usize,
 }
 
-/// Increments the counter attached to `code`, if it has one.
-///
-/// Called by the event macro after the tracing event. It is deliberately infallible: a
-/// poisoned counter lock must not hide the event that was just emitted.
+impl Window {
+    fn admit(&mut self, now: Instant) -> bool {
+        if self
+            .start
+            .is_none_or(|start| now.duration_since(start) >= Duration::from_secs(1))
+        {
+            self.start = Some(now);
+            self.used = 0;
+        }
+        if self.used >= BURST {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
+#[derive(Default)]
+struct Group {
+    window: Mutex<Window>,
+    suppressed: AtomicU64,
+}
+
+static COUNTERS: LazyLock<BTreeMap<&'static str, AtomicU64>> = LazyLock::new(|| {
+    EventCode::ALL
+        .iter()
+        .filter_map(|code| code.counter())
+        .map(|name| (name, AtomicU64::default()))
+        .collect()
+});
+static GROUPS: LazyLock<BTreeMap<&'static str, Group>> = LazyLock::new(|| {
+    EventCode::ALL
+        .iter()
+        .filter_map(|code| code.rate_limit())
+        .map(|name| (name, Group::default()))
+        .collect()
+});
+
+/// Count an occurrence independently of filtering or sampling.
 pub fn record(code: EventCode) {
-    let Some(name) = code.counter() else {
-        return;
-    };
-    let mut map = counters().lock().unwrap_or_else(|error| error.into_inner());
-    *map.entry(name).or_insert(0) += 1;
+    if let Some(name) = code.counter() {
+        COUNTERS[name].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-/// A point-in-time snapshot of every counter this process has incremented.
+/// Common event macro entry point. Unmetered events never consult the clock.
+#[doc(hidden)]
+pub fn record_and_admit(code: EventCode) -> bool {
+    record(code);
+    let Some(name) = code.rate_limit() else {
+        return true;
+    };
+    let group = &GROUPS[name];
+    let allowed = group
+        .window
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .admit(Instant::now());
+    if !allowed {
+        group.suppressed.fetch_add(1, Ordering::Relaxed);
+    }
+    allowed
+}
+
+fn nonzero(name: &str, count: &AtomicU64) -> Option<(String, u64)> {
+    let value = count.load(Ordering::Relaxed);
+    (value > 0).then(|| (name.to_owned(), value))
+}
+
+/// Exact totals by catalog counter including suppressed occurrences.
 #[must_use]
 pub fn snapshot() -> BTreeMap<String, u64> {
-    counters()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    COUNTERS
         .iter()
-        .map(|(name, value)| ((*name).to_owned(), *value))
+        .filter_map(|(name, count)| nonzero(name, count))
+        .collect()
+}
+
+/// Suppressed log records by rate group since process start.
+#[must_use]
+pub fn suppressed() -> BTreeMap<String, u64> {
+    GROUPS
+        .iter()
+        .filter_map(|(name, group)| nonzero(name, &group.suppressed))
         .collect()
 }
 
@@ -79,5 +142,33 @@ mod tests {
         assert!(EventCode::FlowAccepted.counter().is_none());
         record(EventCode::FlowAccepted);
         assert!(!snapshot().contains_key(""));
+    }
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn budget_recovers_at_the_boundary() {
+        let start = Instant::now();
+        let mut window = Window::default();
+        for _ in 0..BURST {
+            assert!(window.admit(start));
+        }
+        assert!(!window.admit(start + Duration::from_millis(999)));
+        assert!(window.admit(start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_burst_is_counted_in_full_and_does_not_silence_other_groups() {
+        let code = EventCode::DatagramWorkersFull;
+        for _ in 0..BURST + 3 {
+            crate::warn!(EventCode::DatagramWorkersFull,flow_id=%crate::FlowId::new(1),limit=256,"datagram worker limit reached");
+        }
+        assert_eq!(snapshot()[code.counter().unwrap()], BURST as u64 + 3);
+        assert_eq!(suppressed()[code.rate_limit().unwrap()], 3);
+        assert!(record_and_admit(EventCode::FlowCapacityReached));
+        assert!(record_and_admit(EventCode::FlowAccepted));
     }
 }

@@ -244,10 +244,8 @@ impl Scheduler {
         interval: Duration,
         ids: Arc<daer_observe::Ids>,
     ) -> Self {
-        let socket_config = daer_outbound::SocketConfig {
-            mark: router.socket_mark(),
-            ..daer_outbound::SocketConfig::default()
-        };
+        let socket_config =
+            daer_outbound::DialerOptions::socket_config_for(router.socket_mark(), None);
         Self {
             router,
             interval,
@@ -351,7 +349,7 @@ impl Scheduler {
             let checker =
                 HttpChecker::new(method, timeout).with_socket_config(self.socket_config.clone());
             let outcome = tokio::time::timeout(timeout, async {
-                let established = target.node.connect(&url.authority()).await?;
+                let established = target.node.connect(url.authority()).await?;
                 checker
                     .check_through(established, &url)
                     .await

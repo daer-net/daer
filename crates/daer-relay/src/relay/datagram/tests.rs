@@ -58,6 +58,7 @@ fn a_touch_makes_a_peer_young_again() {
         datagrams: Arc::new(StubDatagrams),
         last_seen_ms: Arc::new(AtomicU64::new(0)),
         opened_at: Instant::now() - Duration::from_secs(3600),
+        stats: Arc::default(),
         reply_pump: None,
     };
     // One hour of silence, then a datagram: the silence collapses to ~0.
@@ -89,6 +90,7 @@ async fn idle_sessions_are_reaped_and_live_ones_survive() {
             datagrams: Arc::new(StubDatagrams),
             last_seen_ms: Arc::new(AtomicU64::new(0)),
             opened_at: Instant::now() - Duration::from_secs(600),
+            stats: Arc::default(),
             reply_pump: None,
         }),
     );
@@ -99,6 +101,7 @@ async fn idle_sessions_are_reaped_and_live_ones_survive() {
             datagrams: Arc::new(StubDatagrams),
             last_seen_ms: Arc::new(AtomicU64::new(0)),
             opened_at: Instant::now(),
+            stats: Arc::default(),
             reply_pump: None,
         }),
     );
@@ -209,6 +212,7 @@ impl DatagramIngress for ScriptedIngress {
                 .await
                 .map_err(RelayError::Socket)?;
             Ok(crate::inbound::Datagram {
+                feedback: None,
                 flow_id: daer_observe::FlowId::new(1),
                 source,
                 destination: self.next_destination(),
@@ -253,6 +257,7 @@ impl DatagramIngress for LoopbackIngress {
                 .await
                 .map_err(RelayError::Socket)?;
             Ok(crate::inbound::Datagram {
+                feedback: None,
                 flow_id: daer_observe::FlowId::new(1),
                 source,
                 destination: self.destination,
@@ -348,6 +353,7 @@ async fn one_session_per_peer_and_the_table_is_capped() {
     assert_eq!(peers.lock().await.len(), 2);
     assert_eq!(stats.snapshot().sessions_opened, 2);
 
+    assert_eq!(stats.snapshot().peak_sessions, 2);
     let third = SessionKey {
         client: SocketAddr::from((Ipv4Addr::LOCALHOST, 3000)),
         destination,
@@ -577,7 +583,7 @@ async fn echo_origin() -> (SocketAddr, Arc<AtomicUsize>) {
 
 #[derive(Debug)]
 struct CountingFailingRouter {
-    code: daer_observe::ErrorCode,
+    persistent: bool,
     calls: AtomicUsize,
 }
 
@@ -587,87 +593,61 @@ impl DatagramRouter for CountingFailingRouter {
         _facts: crate::inbound::FlowFacts,
         _initial_payload: &'a [u8],
     ) -> OpenDatagram<'a> {
-        let code = self.code;
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async move {
-            Err(DialFailure::new(
-                daer_observe::DialStage::Policy,
-                code,
-                "refused by test double",
-            ))
-        })
+        // Deliberately identical diagnostic codes. Only the typed retry instruction matters.
+        let failure = DialFailure::new(
+            daer_observe::DialStage::Policy,
+            daer_observe::diagnostic::codes::RELAY_DIAL_NO_DATAGRAM,
+            "test",
+        );
+        let error = if self.persistent {
+            DatagramFailure::Persistent(failure)
+        } else {
+            DatagramFailure::Transient(failure)
+        };
+        Box::pin(async move { Err(error) })
     }
 }
 
 #[test]
-fn negative_refusal_cache_suppresses_persistent_codes_until_ttl_and_bounds_capacity() {
-    use daer_observe::diagnostic::codes;
-    let t0 = Instant::now();
-    let mut cache = NegativeRefusalCache::new(Duration::from_secs(10), 2);
-    let key1 = (
-        std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
-    );
-    let key2 = (
-        std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        SocketAddr::from((Ipv4Addr::new(8, 8, 8, 8), 443)),
-    );
-    let key3 = (
-        std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-        SocketAddr::from((Ipv4Addr::new(9, 9, 9, 9), 443)),
-    );
-
-    cache.record(key1, codes::RELAY_DIAL_NO_DATAGRAM, t0);
-    assert!(cache.is_suppressed(key1, t0 + Duration::from_secs(5)));
-    // Falsifier for TTL expiry: once the TTL elapses, suppression stops and entry clears.
-    assert!(!cache.is_suppressed(key1, t0 + Duration::from_secs(10)));
-
-    // Capacity bound: adding three keys with cap = 2 retains only 2 entries.
-    cache.record(
-        key1,
-        codes::RELAY_DIAL_UNSUPPORTED,
-        t0 + Duration::from_secs(11),
-    );
-    cache.record(
-        key2,
-        codes::RELAY_DIAL_NO_NODE,
-        t0 + Duration::from_secs(12),
-    );
-    cache.record(
-        key3,
-        codes::RELAY_DIAL_UNKNOWN_ELECTION,
-        t0 + Duration::from_secs(13),
-    );
-    assert_eq!(cache.entries.len(), 2);
-    assert!(!cache.is_suppressed(key1, t0 + Duration::from_secs(13)));
-    assert!(cache.is_suppressed(key2, t0 + Duration::from_secs(13)));
-    assert!(cache.is_suppressed(key3, t0 + Duration::from_secs(13)));
-}
-
-#[test]
-fn negative_refusal_cache_never_suppresses_transient_errors() {
-    // Falsifier for error code filter: timeouts/connect errors are transient and must not
-    // enter the negative refusal cache.
-    use daer_observe::diagnostic::codes;
+fn refusal_cache_is_bounded_and_scoped_to_epoch_and_flow() {
     let now = Instant::now();
-    let mut cache = NegativeRefusalCache::new(Duration::from_secs(10), 16);
-    let key = (
-        std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
-    );
-    cache.record(key, codes::RELAY_DIAL_TIMEOUT, now);
-    cache.record(key, codes::RELAY_DIAL_CONNECT, now);
-    assert!(!cache.is_suppressed(key, now + Duration::from_millis(1)));
+    let mut cache = NegativeRefusalCache::new(Duration::from_secs(10), 2);
+    let key = |port| {
+        (
+            (7, 0),
+            SessionKey {
+                client: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                destination: SocketAddr::from(([1, 1, 1, 1], 443)),
+            },
+        )
+    };
+    cache.insert(key(1), Refusal::Policy, now);
+    assert_eq!(cache.lookup(key(1), now), Some(Refusal::Policy));
+    assert_eq!(cache.lookup(((8, 0), key(1).1), now), None);
+    assert_eq!(cache.lookup(((7, 1), key(1).1), now), None);
+    assert_eq!(cache.lookup(key(2), now), None);
+    let later = now + Duration::from_secs(1);
+    cache.insert(key(2), Refusal::Failure, later);
+    cache.insert(key(3), Refusal::Policy, later);
+    assert_eq!(cache.lookup(key(1), later), None);
+    assert_eq!(cache.lookup(key(2), later), Some(Refusal::Failure));
+    assert_eq!(cache.lookup(key(3), later), Some(Refusal::Policy));
+    for port in [2, 3] {
+        assert_eq!(
+            cache.lookup(key(port), later + Duration::from_secs(10)),
+            None
+        );
+    }
 }
 
 #[tokio::test]
 async fn repeated_persistent_refusals_short_circuit_router_while_transient_ones_retry() {
-    use daer_observe::diagnostic::codes;
     let destination: SocketAddr = "1.1.1.1:443".parse().expect("addr");
     let ingress = LoopbackIngress::bind(destination).await;
     let ingress_dyn = as_ingress(&ingress);
     let persistent_router = Arc::new(CountingFailingRouter {
-        code: codes::RELAY_DIAL_NO_DATAGRAM,
+        persistent: true,
         calls: AtomicUsize::new(0),
     });
     let stats = Arc::new(DatagramStats::default());
@@ -680,7 +660,7 @@ async fn repeated_persistent_refusals_short_circuit_router_while_transient_ones_
         stats: Arc::clone(&stats),
     };
 
-    for port in [30001u16, 30002, 30003] {
+    for port in [30001u16, 30001, 30002] {
         let key = SessionKey {
             client: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             destination,
@@ -700,13 +680,13 @@ async fn repeated_persistent_refusals_short_circuit_router_while_transient_ones_
     }
     assert_eq!(
         persistent_router.calls.load(Ordering::Relaxed),
-        1,
-        "repeated persistent refusals from the same client IP + destination must short-circuit"
+        2,
+        "only the same flow may reuse a persistent refusal"
     );
 
-    // Falsifier: transient timeouts must continue invoking the router every time.
+    // Falsifier: transient failures must continue invoking the router every time.
     let transient_router = Arc::new(CountingFailingRouter {
-        code: codes::RELAY_DIAL_TIMEOUT,
+        persistent: false,
         calls: AtomicUsize::new(0),
     });
     let transient_service = DatagramService {
@@ -716,7 +696,7 @@ async fn repeated_persistent_refusals_short_circuit_router_while_transient_ones_
         stats,
     };
     let transient_cache = Arc::new(Mutex::new(NegativeRefusalCache::default()));
-    for port in [40001u16, 40002, 40003] {
+    for port in [40001u16; 3] {
         let key = SessionKey {
             client: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
             destination,
@@ -737,7 +717,73 @@ async fn repeated_persistent_refusals_short_circuit_router_while_transient_ones_
     assert_eq!(
         transient_router.calls.load(Ordering::Relaxed),
         3,
-        "transient dial timeouts must never be suppressed by the negative cache"
+        "transient failures must never be suppressed by the negative cache"
+    );
+}
+
+#[derive(Debug)]
+struct CountingDroppingRouter {
+    reject: bool,
+    calls: AtomicUsize,
+}
+
+impl DatagramRouter for CountingDroppingRouter {
+    fn open_datagram<'a>(
+        &'a self,
+        _facts: FlowFacts,
+        _initial_payload: &'a [u8],
+    ) -> OpenDatagram<'a> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            Ok(if self.reject {
+                DatagramAction::Reject
+            } else {
+                DatagramAction::Drop
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn policy_drop_short_circuits_repeated_datagrams_via_negative_cache() {
+    let destination: SocketAddr = "142.251.150.119:443".parse().expect("addr");
+    let ingress = LoopbackIngress::bind(destination).await;
+    let router = Arc::new(CountingDroppingRouter {
+        reject: false,
+        calls: AtomicUsize::new(0),
+    });
+    let stats = Arc::new(DatagramStats::default());
+    let peers: Arc<Mutex<HashMap<SessionKey, Arc<Peer>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let negative_refusals = Arc::new(Mutex::new(NegativeRefusalCache::default()));
+    let service = DatagramService {
+        ingress: as_ingress(&ingress),
+        router: Arc::clone(&router) as Arc<dyn DatagramRouter>,
+        options: RelayOptions::default(),
+        stats,
+    };
+
+    for port in [50001u16, 50001, 50002] {
+        let key = SessionKey {
+            client: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            destination,
+        };
+        assert!(matches!(
+            peer_for(
+                &peers,
+                &negative_refusals,
+                key,
+                daer_observe::FlowId::new(3),
+                b"quic-initial",
+                &service,
+            )
+            .await,
+            PeerOutcome::Dropped
+        ));
+    }
+    assert_eq!(
+        router.calls.load(Ordering::Relaxed),
+        2,
+        "suppress retransmits, but a new source port must get its own routing decision"
     );
 }
 
@@ -1006,10 +1052,12 @@ async fn shutdown_aborts_live_reply_pumps_and_drops_transports() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(stats.snapshot().sessions_opened, 1);
+    assert_eq!(stats.snapshot().active_sessions, 1);
     assert_eq!(dropped.load(Ordering::Relaxed), 0);
 
     let _ = shutdown_tx.send(());
     relay.await.expect("join").expect("serve_datagrams ok");
+    assert_eq!(stats.snapshot().active_sessions, 0);
 
     for _ in 0..20 {
         if dropped.load(Ordering::Relaxed) == 1 {
@@ -1128,4 +1176,120 @@ async fn server_replies_keep_unidirectional_session_alive_past_idle_timeout() {
     );
     assert_eq!(peers.lock().await.len(), 1);
     assert!(stats.snapshot().to_client > 0);
+}
+
+#[tokio::test]
+async fn cached_policy_drops_count_every_packet_without_opening_or_failing_a_session() {
+    for reject in [false, true] {
+        check_refusals(reject).await;
+    }
+}
+
+async fn check_refusals(reject: bool) {
+    let ingress = LoopbackIngress::bind("127.0.0.1:443".parse().unwrap()).await;
+    let client = TokioUdp::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let router = Arc::new(CountingDroppingRouter {
+        reject,
+        calls: AtomicUsize::new(0),
+    });
+    let stats = Arc::new(DatagramStats::default());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let relay = tokio::spawn(serve_datagrams(
+        as_ingress(&ingress),
+        router.clone(),
+        RelayOptions::default(),
+        stats.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    for _ in 0..2 {
+        client.send_to(b"retry", ingress.address()).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stats.snapshot().dropped_policy < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both drops accounted for");
+    stop.send(()).unwrap();
+    relay.await.unwrap().unwrap();
+    assert_eq!(router.calls.load(Ordering::Relaxed), 1);
+    // Falsifier: no failure, session allocation, reply or forwarded bytes.
+    assert_eq!(
+        stats.snapshot(),
+        DatagramSnapshot {
+            dropped_policy: 2,
+            reject_suppressed: u64::from(reject),
+            ..Default::default()
+        }
+    );
+    assert!(ingress.replies().is_empty());
+}
+
+#[derive(Debug)]
+struct BlockedReplies(Arc<tokio::sync::Semaphore>);
+
+impl DatagramRouter for BlockedReplies {
+    fn open_datagram<'a>(&'a self, _: FlowFacts, _: &'a [u8]) -> OpenDatagram<'a> {
+        let permits = Arc::clone(&self.0);
+        Box::pin(async move {
+            Ok(DatagramAction::Reply(Box::pin(async move {
+                permits.acquire().await.ok()?.forget();
+                Some(vec![1])
+            })))
+        })
+    }
+}
+
+#[tokio::test]
+async fn blocked_stateless_replies_are_bounded_and_capacity_recovers() {
+    // Falsifier: one more blocked query gets admitted, or no new query fits after release.
+    let ingress = LoopbackIngress::bind("192.0.2.1:53".parse().expect("address")).await;
+    let permits = Arc::new(tokio::sync::Semaphore::new(0));
+    let stats = Arc::new(DatagramStats::default());
+    let relay = tokio::spawn(serve_datagrams(
+        as_ingress(&ingress),
+        Arc::new(BlockedReplies(Arc::clone(&permits))),
+        RelayOptions::default(),
+        Arc::clone(&stats),
+        std::future::pending(),
+    ));
+    let client = TokioUdp::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("client");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for expected in 1..=MAX_PENDING_DATAGRAMS + 1 {
+            client.send_to(&[1], ingress.address()).await.expect("send");
+            while stats.to_upstream() + stats.snapshot().dropped_full < expected as u64 {
+                tokio::task::yield_now().await;
+            }
+        }
+        assert_eq!(stats.snapshot().dropped_full, 1);
+        assert_eq!(stats.snapshot().active_sessions, 0);
+        assert_eq!(stats.snapshot().sessions_full, 0);
+        assert_eq!(stats.snapshot().workers_full, 1);
+        assert_eq!(stats.workers().current, MAX_PENDING_DATAGRAMS);
+        assert_eq!(stats.workers().saturations, 1);
+        permits.add_permits(MAX_PENDING_DATAGRAMS);
+        while stats.snapshot().to_client < MAX_PENDING_DATAGRAMS as u64 {
+            tokio::task::yield_now().await;
+        }
+        client
+            .send_to(&[1], ingress.address())
+            .await
+            .expect("retry");
+        while stats.to_upstream() == MAX_PENDING_DATAGRAMS as u64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(stats.snapshot().dropped_full, 1);
+    })
+    .await
+    .expect("capacity recovers");
+    relay.abort();
+    let _ = relay.await;
+    assert_eq!(stats.workers().current, 0);
+    assert_eq!(stats.workers().peak, MAX_PENDING_DATAGRAMS);
+    assert_eq!(Arc::strong_count(&permits), 1);
 }

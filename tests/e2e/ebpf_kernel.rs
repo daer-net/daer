@@ -45,7 +45,7 @@ fn param() -> RuntimeParam {
         device_ifindex: 1,
         netns_id: 0,
         peer_mac: [0x02, 0, 0, 0, 0, 0x01],
-        padding_after_mac: [0, 0],
+        feedback_port: 0,
         use_redirect_peer: false,
         has_bpf_get_current_task: true,
         datapath_generation: 1,

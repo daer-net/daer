@@ -30,6 +30,30 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Concurrent Cargo builds must see a complete generated file. Leave identical
+/// output untouched so building the BPF object does not invalidate Rust crates.
+fn write_generated(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    if fs::read(path).is_ok_and(|previous| previous == text.as_bytes()) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    let temporary = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)
+        .map_err(|error| format!("create {}: {error}", temporary.display()))?;
+    if let Err(error) = file
+        .write_all(text.as_bytes())
+        .and_then(|()| fs::rename(&temporary, path))
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("generate {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -145,6 +169,10 @@ fn build_ebpf(build_tests: bool) {
     }
 }
 
+// Capturing the previous value of an atomic add requires BPF ISA v3.
+// Older clang versions default to v1 even on a TCX-capable build host.
+const BPF_CPU_FLAG: &str = "-mcpu=v3";
+
 /// One clang invocation, shared by the production object and the test object so the two
 /// cannot drift in flags (ADR-0022).
 ///
@@ -169,6 +197,7 @@ fn compile(
         "-Wno-missing-declarations",
         "-target",
         "bpf",
+        BPF_CPU_FLAG,
         &format!("-D__TARGET_ARCH_{bpf_arch}"),
         &format!("-DMAX_MATCH_SET_LEN={max_match_set_len}"),
     ]);
@@ -284,7 +313,7 @@ fn generate_schema(write: bool) {
     let schema_text = String::from_utf8(output.stdout).expect("valid utf-8 schema");
     if write {
         let dest = root.join("daer.schema.json");
-        fs::write(&dest, &schema_text).expect("failed to write daer.schema.json");
+        write_generated(&dest, &schema_text).expect("failed to write daer.schema.json");
         println!("wrote {}", dest.display());
     } else {
         print!("{schema_text}");
@@ -640,6 +669,22 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    #[test]
+    fn generated_sources_are_replaced_only_when_changed() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = temporary_root();
+        let path = root.join("generated.rs");
+        write_generated(&path, "first").unwrap();
+        let original = fs::File::open(&path).unwrap();
+        let inode = original.metadata().unwrap().ino();
+        write_generated(&path, "first").unwrap();
+        assert_eq!(inode, path.metadata().unwrap().ino());
+        write_generated(&path, "second").unwrap();
+        assert_ne!(inode, path.metadata().unwrap().ino());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_installed_unit_follows_the_requested_prefix() {

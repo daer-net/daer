@@ -129,9 +129,13 @@ path and for a DNS query.
 | `debug` | Per-flow success and decision detail | accepted, decided, closed, cache hit, health probe |
 | `trace` | Per-query/packet internals, opt-in | cache internals, `asis`, per-datagram detail |
 
-No client-visible failure may be `debug`-only. Every `warn`/`error` event has a counter and
-a rate-limit group; the counter is exact, the log is the sampled view. A `debug` event may be
-sampled when the per-flow volume would otherwise flood the journal.
+No client-visible failure may be `debug`-only. The shared event macros increment
+catalog counters before filtering or sampling. Each declared rate group shares a
+budget of 16 records per fixed one-second window on a monotonic clock. Admission
+precedes field formatting and both log sinks. The daemon exposes exact totals by
+counter in `event_counters` and withheld records by group in `event_suppressed`.
+Both key sets come from the catalog. Flow IDs, addresses and names belong in
+individual events and never allocate new counter or rate-limit entries.
 
 ### 5. The daemon owns a flight recorder and incident artifacts
 

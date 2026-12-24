@@ -39,6 +39,7 @@ pub const INGRESS_TESTS: &[&str] = &[
     "control_transparent::",
     "control_transparent_udp4::",
     "control_transparent_udp6::",
+    "control_udp_feedback::",
     "control_netns_lifecycle::",
     "cli_reload::",
     "cli_live::",

@@ -97,6 +97,14 @@ fn json_is_the_versioned_snapshot_and_bundle_is_self_contained() {
         serde_json::from_slice(&fs::read(bundle.join("snapshot.json")).expect("snapshot"))
             .expect("snapshot JSON");
     assert_eq!(snapshot["run_id"], "r0000000000000001");
+    let stdout: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON document");
+    assert_eq!(stdout, snapshot);
+    assert_eq!(snapshot["snapshot_source"], "file");
+    assert!(
+        snapshot["snapshot_age_ms"].is_null(),
+        "legacy snapshots have unknown age"
+    );
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(bundle.join("manifest.json")).expect("manifest"))
             .expect("manifest JSON");

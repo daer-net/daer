@@ -32,9 +32,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use netune::{
-    Client, ClientConfig, Pool, RequestHead, SocketConfig, Target, TcpConnector, TlsRouterConnector,
-};
+use netune::{Client, RequestHead, SocketConfig};
 
 /// Which wire format a subscription body was decoded from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,54 +247,14 @@ pub async fn fetch_body_conditional(
     timeout: Duration,
     socket_config: SocketConfig,
 ) -> Result<FetchOutcome, SubscriptionError> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| SubscriptionError::Fetch("no scheme in the subscription URL".to_owned()))?;
-
-    // Split the authority from the path. The query belongs to the path: it is the
-    // part that carries the token, and it must reach the server.
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
-    };
-    if authority.is_empty() {
-        return Err(SubscriptionError::Fetch(
-            "no host in the subscription URL".to_owned(),
-        ));
-    }
-
-    let connector = TcpConnector::new()
-        .with_socket_config(socket_config)
-        .with_connect_timeout(Some(timeout));
-    let connector = TlsRouterConnector::new(connector);
-    let config = ClientConfig::default()
-        .with_max_redirects(5)
-        .with_user_agent(format!("daer/{}", env!("CARGO_PKG_VERSION")));
-    let client = Client::new(connector, Pool::default(), config);
-
-    let target = match scheme.to_ascii_lowercase().as_str() {
-        "https" => {
-            let (endpoint, host) = if let Some((host, _port)) = authority.rsplit_once(':') {
-                (authority.to_owned(), host.to_owned())
-            } else {
-                (format!("{authority}:443"), authority.to_owned())
-            };
-            Target::tls(endpoint, host)
-        }
-        "http" => {
-            let endpoint = if authority.contains(':') {
-                authority.to_owned()
-            } else {
-                format!("{authority}:80")
-            };
-            Target::plain(endpoint)
-        }
-        other => {
-            return Err(SubscriptionError::Fetch(format!(
-                "unsupported subscription scheme {other:?}; expected http or https"
-            )));
-        }
-    };
+    let (target, path) = crate::http_target::parse(url)
+        .map_err(|message| SubscriptionError::Fetch(message.to_owned()))?;
+    let client = Client::builder()
+        .socket_config(socket_config)
+        .connect_timeout(Some(timeout))
+        .max_redirects(5)
+        .user_agent(format!("daer/{}", env!("CARGO_PKG_VERSION")))
+        .build();
 
     let mut head = RequestHead::new(netune::Method::GET, path);
     if let Some(etag_val) = etag {

@@ -952,16 +952,9 @@ impl NodeEndpoint {
                         }
                     }
                 }
-                if matches!(node.quic.congestion, Hysteria2Congestion::Brutal)
-                    && node.bandwidth.up_mbps == 0
-                    && node.bandwidth.down_mbps == 0
-                {
-                    return Err(
-                        "hysteria2: congestion = \"brutal\" pins the window to a configured \
-                         rate, so at least one of [node.bandwidth] up-mbps/down-mbps must be set"
-                            .to_owned(),
-                    );
-                }
+                node.quic
+                    .congestion
+                    .brutal_bits_per_second(node.bandwidth.up_mbps)?;
                 if let Some(pin) = &node.tls.pin_sha256 {
                     let digits: String = pin
                         .chars()
@@ -1580,7 +1573,7 @@ pub struct Hysteria2Quic {
     /// Keep-alive period. Zero keeps daer's 10 s default.
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub keep_alive_period: TimeSpan,
-    /// Congestion controller. `brutal` needs `[node.bandwidth]`.
+    /// Congestion controller. `brutal` requires a positive `[node.bandwidth].up-mbps`.
     pub congestion: Hysteria2Congestion,
     /// Disable netune's DPLPMTUD probing and keep datagrams at the QUIC
     /// 1200-byte floor, matching the reference's `disablePathMTUDiscovery`.
@@ -1603,11 +1596,28 @@ pub enum Hysteria2Congestion {
     Bbr,
     Cubic,
     NewReno,
-    /// The reference's throughput-pinning controller; needs `up-mbps`/`down-mbps`.
+    /// The reference's throughput-pinning controller uses `up-mbps`.
     Brutal,
 }
 
 impl Hysteria2Congestion {
+    /// Resolve the send rate once for structured nodes and link-based dials.
+    pub fn brutal_bits_per_second(self, up_mbps: u64) -> Result<Option<u64>, String> {
+        if self != Self::Brutal {
+            return Ok(None);
+        }
+        if up_mbps == 0 {
+            return Err(
+                "hysteria2: brutal requires positive [node.bandwidth].up-mbps. \
+                down-mbps sets the Hysteria-CC-RX receive rate."
+                    .to_owned(),
+            );
+        }
+        up_mbps.checked_mul(1_000_000).map(Some).ok_or_else(|| {
+            "hysteria2: up-mbps overflows the send rate in bits per second".to_owned()
+        })
+    }
+
     /// The canonical link spelling.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -1941,12 +1951,6 @@ impl Flow {
     #[must_use]
     pub const fn is_vision(self) -> bool {
         matches!(self, Self::Vision | Self::VisionUdp443)
-    }
-
-    /// Whether UDP/443 may use the flow.
-    #[must_use]
-    pub const fn allows_udp443(self) -> bool {
-        matches!(self, Self::VisionUdp443)
     }
 
     /// The reference's spelling.

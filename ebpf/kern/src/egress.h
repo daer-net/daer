@@ -434,6 +434,61 @@ int tproxy_lan_wan_egress_l3(struct __sk_buff *skb)
 	return do_tproxy_lan_wan_egress(skb, 0);
 }
 
+/* Per-packet evidence only. No payload, route or admission verdict is stored.
+ * The private iif policy route is independent of skb->mark. */
+struct udp_quote {
+	__u8 headers[48];
+	__u64 received_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__type(key, __u32);
+	__type(value, struct udp_quote);
+	__uint(max_entries, 1024);
+} udp_quotes SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__type(key, __u32);
+	__type(value, __u32);
+	__uint(max_entries, 1);
+} quote_sequence SEC(".maps");
+
+static __always_inline void remember_udp_headers(struct __sk_buff *skb)
+{
+	struct udp_quote quote = {};
+	__be16 port;
+	__u32 zero = 0;
+	__u32 *sequence;
+	__u32 token;
+
+	if (skb->protocol == bpf_htons(ETH_P_IP)) {
+		if (bpf_skb_load_bytes(skb, ETH_HLEN, quote.headers, 28) ||
+		    quote.headers[0] != 0x45 || quote.headers[9] != IPPROTO_UDP ||
+		    (quote.headers[6] & 0x3f) || quote.headers[7])
+			return;
+		__builtin_memcpy(&port, &quote.headers[22], 2);
+	} else if (skb->protocol == bpf_htons(ETH_P_IPV6)) {
+		if (bpf_skb_load_bytes(skb, ETH_HLEN, quote.headers, 48) ||
+		    quote.headers[6] != IPPROTO_UDP)
+			return;
+		__builtin_memcpy(&port, &quote.headers[42], 2);
+	} else {
+		return;
+	}
+	if (port != bpf_htons(PARAM.feedback_port))
+		return;
+	sequence = bpf_map_lookup_elem(&quote_sequence, &zero);
+	if (!sequence)
+		return;
+	quote.received_ns = bpf_ktime_get_boot_ns();
+	token = __sync_fetch_and_add(sequence, 1) + 1;
+	if (token && token != TPROXY_MARK &&
+	    !bpf_map_update_elem(&udp_quotes, &token, &quote, BPF_NOEXIST))
+		skb->mark = token;
+}
+
 SEC("classifier/daer0peer_ingress")
 int tproxy_daer0peer_ingress(struct __sk_buff *skb)
 {
@@ -448,9 +503,7 @@ int tproxy_daer0peer_ingress(struct __sk_buff *skb)
 		return DAER_TC_DROP;
 	}
 
-	/* ip rule add fwmark 0x8000000/0x8000000 table 2023
-   * ip route add local default dev lo table 2023
-   */
+	/* Table 2023 matches iif daer0peer, including packet-specific marks. */
 	skb->mark = TPROXY_MARK;
 	bpf_skb_change_type(skb, PACKET_HOST);
 
@@ -463,6 +516,8 @@ int tproxy_daer0peer_ingress(struct __sk_buff *skb)
 	__u8 l4proto = kind == 1 ? IPPROTO_TCP : (kind == 2 ? IPPROTO_UDP : 0);
 	if (l4proto == 0)
 		l4proto = skb->cb[1];
+	if (PARAM.feedback_port && l4proto == IPPROTO_UDP)
+		remember_udp_headers(skb);
 	if (l4proto != 0)
 		assign_listener(skb, l4proto);
 	else

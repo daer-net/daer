@@ -48,33 +48,8 @@ use std::time::{Duration, Instant};
 
 use daer_proxy_protocols::{DialerOptions, ProxyDialer};
 
-/// The `xray` binary, or `None` when the machine has none.
-///
-/// `XRAY_BIN` first so a developer can point at a checkout build (`../Xray-core/xray`),
-/// then `PATH`. Returning `None` is what turns the test into a stated skip.
-fn xray() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XRAY_BIN") {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("xray"))
-        .find(|candidate| candidate.is_file())
-}
-
-/// A port nobody is listening on, obtained by letting the kernel choose one.
-///
-/// The socket is closed before the server binds it, so this is a race in principle. It is
-/// the usual trade and the window is microseconds; the alternative — a fixed port — fails
-/// every time two test runs overlap, which is worse.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("binds an ephemeral port")
-        .local_addr()
-        .expect("has an address")
-        .port()
-}
+use super::protocol_fixture::xray;
+use crate::common::unused_port as free_port;
 
 /// `xray x25519` output: the key pair the REALITY inbound and the link must agree on.
 struct Keys {

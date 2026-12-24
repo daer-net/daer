@@ -26,16 +26,19 @@
 //! unrelated destinations look like one flow to the server's NAT table — which is what the
 //! constant `1` did.
 
+use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use bytes::Bytes;
 use netune::{DatagramConnector, DatagramTransport, EstablishedDatagrams, NetError};
 use netune_quic::owned::Connection as QuicConnection;
 use netune_trace::TraceCollector;
 
-use crate::hysteria2::connector::Hysteria2Connector;
+use crate::hysteria2::connector::{Connection, Hysteria2Connector};
 use crate::hysteria2::varint::{decode_varint_slice, encode_varint};
 
 /// The QUIC datagram frame's maximum payload, from the reference
@@ -43,6 +46,7 @@ use crate::hysteria2::varint::{decode_varint_slice, encode_varint};
 const MAX_DATAGRAM_FRAME: usize = 1200;
 /// The reference's ceiling on a reassembled UDP payload (`MaxUDPSize = 4096`).
 const MAX_UDP_SIZE: usize = 4096;
+const REPLY_LIMIT: usize = 32;
 
 /// Hands out session ids, one per UDP flow.
 ///
@@ -88,9 +92,96 @@ impl DatagramConnector for Hysteria2DatagramConnector {
     }
 }
 
+/// One receiver per authenticated QUIC connection. A slow flow can lose
+/// datagrams, but cannot block the reader or consume another flow's reply.
+pub(super) struct DatagramRouter {
+    routes: Arc<Mutex<Routes>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Routes {
+    sessions: HashMap<u32, Route>,
+    closed: bool,
+}
+
+struct Route {
+    assembler: FragmentAssembler,
+    replies: mpsc::Sender<Vec<u8>>,
+}
+
+impl Routes {
+    fn register(&mut self) -> Result<(u32, mpsc::Receiver<Vec<u8>>), NetError> {
+        if self.closed {
+            return Err(NetError::Protocol("Hysteria 2 connection closed".into()));
+        }
+        let mut id = next_session_id();
+        while id == 0 || self.sessions.contains_key(&id) {
+            id = next_session_id();
+        }
+        let (replies, receiver) = mpsc::channel(REPLY_LIMIT);
+        self.sessions.insert(
+            id,
+            Route {
+                assembler: FragmentAssembler::default(),
+                replies,
+            },
+        );
+        Ok((id, receiver))
+    }
+
+    fn deliver(&mut self, datagram: &[u8]) {
+        if let Some(fragment) = parse_message(datagram)
+            && let Some(route) = self.sessions.get_mut(&fragment.session_id)
+            && let Some(payload) = route.assembler.feed(&fragment)
+        {
+            // Drop newest on saturation. UDP has no per-session backpressure.
+            if let Err(mpsc::error::TrySendError::Full(_)) = route.replies.try_send(payload) {
+                daer_observe::warn!(
+                    daer_observe::EventCode::HysteriaReplyQueueFull,
+                    session_id = fragment.session_id,
+                    limit = REPLY_LIMIT,
+                    "Hysteria 2 UDP reply queue full"
+                );
+            }
+        }
+    }
+}
+
+impl DatagramRouter {
+    fn start(connection: QuicConnection) -> Self {
+        let routes = Arc::new(Mutex::new(Routes::default()));
+        let table = Arc::clone(&routes);
+        let reader = tokio::spawn(async move {
+            let closed = connection.closed();
+            tokio::pin!(closed);
+            loop {
+                tokio::select! {
+                    () = &mut closed => break,
+                    packet = connection.recv_datagram() => {
+                        let Ok(packet) = packet else { break };
+                        table.lock().expect("session routes").deliver(&packet);
+                    }
+                }
+            }
+            let mut routes = table.lock().expect("session routes");
+            routes.closed = true;
+            routes.sessions.clear();
+        });
+        Self { routes, reader }
+    }
+}
+
+impl Drop for DatagramRouter {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// A connected UDP session over a Hysteria 2 node's QUIC connection.
 pub struct Hysteria2DatagramSession {
-    connection: QuicConnection,
+    connection: Arc<Connection>,
+    replies: AsyncMutex<mpsc::Receiver<Vec<u8>>>,
     authority: String,
     session_id: u32,
     packet_id: AtomicU16,
@@ -106,17 +197,20 @@ impl std::fmt::Debug for Hysteria2DatagramSession {
 }
 
 impl Hysteria2DatagramSession {
-    /// Constructs a session with a freshly allocated id.
-    #[must_use]
-    pub fn new(connection: QuicConnection, authority: String) -> Self {
-        Self {
+    pub(super) fn new(connection: Arc<Connection>, authority: String) -> Result<Self, NetError> {
+        let router = connection
+            .datagrams
+            .get_or_init(|| DatagramRouter::start(connection.transport().clone()));
+        let (session_id, replies) = router.routes.lock().expect("session routes").register()?;
+        Ok(Self {
             connection,
+            replies: AsyncMutex::new(replies),
             authority,
-            session_id: next_session_id(),
+            session_id,
             // Fragment-capable ids start at 1 in the reference's own tests; the value is
             // opaque to the server and only has to be unique per datagram.
             packet_id: AtomicU16::new(1),
-        }
+        })
     }
 
     /// The session id, for a diagnostic that has to correlate with a server log.
@@ -139,6 +233,19 @@ fn varint_len(value: u64) -> usize {
         64..=16_383 => 2,
         16_384..=1_073_741_823 => 4,
         _ => 8,
+    }
+}
+
+impl Drop for Hysteria2DatagramSession {
+    fn drop(&mut self) {
+        if let Some(router) = self.connection.datagrams.get() {
+            router
+                .routes
+                .lock()
+                .expect("session routes")
+                .sessions
+                .remove(&self.session_id);
+        }
     }
 }
 
@@ -172,38 +279,43 @@ impl DatagramTransport for Hysteria2DatagramSession {
 
             let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed);
             let header = self.header_size();
-            let max_payload = MAX_DATAGRAM_FRAME.saturating_sub(header);
+            let frame_limit = self
+                .connection
+                .transport()
+                .max_datagram_size()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "QUIC datagrams unavailable")
+                })?
+                .min(MAX_DATAGRAM_FRAME);
+            let max_payload = frame_limit.saturating_sub(header);
             if max_payload == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "the address {:?} leaves no room in a {MAX_DATAGRAM_FRAME} byte datagram",
+                        "the address {:?} leaves no room in a {frame_limit} byte datagram",
                         self.authority
                     ),
                 ));
             }
 
-            let fragment_count = payload
-                .len()
-                .div_ceil(max_payload)
-                .clamp(1, usize::from(u8::MAX));
-            let mut offset = 0usize;
-            for fragment_id in 0..fragment_count {
-                let end = (offset + max_payload).min(payload.len());
-                let fragment = &payload[offset..end];
+            let fragment_count =
+                u8::try_from(payload.len().div_ceil(max_payload)).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "too many Hysteria 2 fragments")
+                })?;
+            for (fragment_id, fragment) in (0..fragment_count).zip(payload.chunks(max_payload)) {
                 let mut packet = Vec::with_capacity(header + fragment.len());
                 packet.extend_from_slice(&self.session_id.to_be_bytes());
                 packet.extend_from_slice(&packet_id.to_be_bytes());
-                packet.push(fragment_id as u8);
-                packet.push(fragment_count as u8);
+                packet.push(fragment_id);
+                packet.push(fragment_count);
                 encode_varint(self.authority.len() as u64, &mut packet);
                 packet.extend_from_slice(self.authority.as_bytes());
                 packet.extend_from_slice(fragment);
                 self.connection
+                    .transport()
                     .send_datagram(Bytes::from(packet))
                     .await
                     .map_err(|error| io::Error::other(format!("send datagram failed: {error}")))?;
-                offset = end;
             }
 
             Ok(payload.len())
@@ -215,30 +327,15 @@ impl DatagramTransport for Hysteria2DatagramSession {
         buffer: &'a mut [u8],
     ) -> Pin<Box<dyn std::future::Future<Output = Result<usize, io::Error>> + Send + 'a>> {
         Box::pin(async move {
-            // The reference can only reassemble one packet id at a time
-            // (`core/internal/frag`'s `Defragger`), so this mirrors that: a new packet id
-            // discards any partial state.
-            let mut assembler = FragmentAssembler::default();
-            loop {
-                let datagram =
-                    self.connection.recv_datagram().await.map_err(|error| {
-                        io::Error::other(format!("read datagram failed: {error}"))
-                    })?;
-                let Some(fragment) = parse_message(&datagram) else {
-                    // A malformed datagram is dropped rather than surfaced: the reference does
-                    // the same, and one stray packet must not kill the flow.
-                    continue;
-                };
-                if fragment.session_id != self.session_id {
-                    continue;
-                }
-                let Some(assembled) = assembler.feed(&fragment) else {
-                    continue;
-                };
-                let take = assembled.len().min(buffer.len());
-                buffer[..take].copy_from_slice(&assembled[..take]);
-                return Ok(take);
-            }
+            let payload = self.replies.lock().await.recv().await.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "Hysteria 2 datagram reader stopped",
+                )
+            })?;
+            let take = payload.len().min(buffer.len());
+            buffer[..take].copy_from_slice(&payload[..take]);
+            Ok(take)
         })
     }
 }
@@ -290,7 +387,11 @@ struct FragmentAssembler {
 
 impl FragmentAssembler {
     fn feed(&mut self, fragment: &ReceivedFragment<'_>) -> Option<Vec<u8>> {
+        if fragment.payload.len() > MAX_UDP_SIZE {
+            return None;
+        }
         if fragment.fragment_count <= 1 {
+            *self = Self::default();
             return Some(fragment.payload.to_vec());
         }
         if self.packet_id != Some(fragment.packet_id)
@@ -303,6 +404,10 @@ impl FragmentAssembler {
         }
         let slot = &mut self.fragments[usize::from(fragment.fragment_id)];
         if slot.is_some() {
+            return None;
+        }
+        if self.total + fragment.payload.len() > MAX_UDP_SIZE {
+            *self = Self::default();
             return None;
         }
         self.total += fragment.payload.len();
@@ -337,6 +442,39 @@ mod tests {
         out.extend_from_slice(address.as_bytes());
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn saturated_and_unknown_sessions_cannot_steal_or_block_other_replies() {
+        let mut routes = Routes::default();
+        let (a, mut slow) = routes.register().unwrap();
+        let (b, mut fast) = routes.register().unwrap();
+        routes.deliver(&message(0, 1, 0, 1, b"unknown"));
+        for _ in 0..REPLY_LIMIT {
+            routes.deliver(&message(a, 1, 0, 1, b"slow"));
+        }
+        routes.deliver(&message(a, 2, 0, 1, b"overflow"));
+        routes.deliver(&message(b, 1, 0, 1, b"fast"));
+        assert_eq!(fast.try_recv().unwrap(), b"fast");
+        for _ in 0..REPLY_LIMIT {
+            assert_eq!(slow.try_recv().unwrap(), b"slow");
+        }
+        assert!(slow.try_recv().is_err());
+        routes.deliver(&message(a, 3, 0, 1, b"recovered"));
+        assert_eq!(slow.try_recv().unwrap(), b"recovered");
+    }
+
+    #[test]
+    fn oversize_reassembly_and_interrupted_packets_never_reach_the_client() {
+        let mut routes = Routes::default();
+        let (id, mut rx) = routes.register().unwrap();
+        routes.deliver(&message(id, 1, 0, 2, &[0; MAX_UDP_SIZE]));
+        routes.deliver(&message(id, 1, 1, 2, b"x"));
+        routes.deliver(&message(id, 2, 0, 2, b"old"));
+        routes.deliver(&message(id, 3, 0, 1, b"current"));
+        routes.deliver(&message(id, 2, 1, 2, b"tail"));
+        assert_eq!(rx.try_recv().unwrap(), b"current");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -419,6 +557,6 @@ mod tests {
         let second = next_session_id();
         assert_ne!(first, second);
         assert_ne!(first, 0);
-        assert_eq!(second, first + 1);
+        assert_ne!(second, 0);
     }
 }

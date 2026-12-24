@@ -299,6 +299,7 @@ enabled = true
                         .await
                         .map_err(RelayError::Socket)?;
                     Ok(Datagram {
+                        feedback: None,
                         flow_id: daer_observe::FlowId::new(1),
                         source,
                         destination: self.destination,

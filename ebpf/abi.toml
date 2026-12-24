@@ -45,8 +45,8 @@ name = "peer_mac"
 c_type = "[u8; 6]"
 
 [[params.fields]]
-name = "padding_after_mac"
-c_type = "[u8; 2]"
+name = "feedback_port"
+c_type = "u16"
 
 [[params.fields]]
 name = "use_redirect_peer"
@@ -73,6 +73,16 @@ generationality = "per-generation"
 [[maps]]
 name = "listen_socket_map"
 rust_const = "LISTEN_SOCKET"
+generationality = "shared"
+
+[[maps]]
+name = "udp_quotes"
+rust_const = "UDP_QUOTES"
+generationality = "shared"
+
+[[maps]]
+name = "quote_sequence"
+rust_const = "QUOTE_SEQUENCE"
 generationality = "shared"
 
 [[maps]]
@@ -829,3 +839,16 @@ value = 7
 name = "DAER_EVENT_MAX"
 rust_const = "MAX"
 value = 8
+
+# Unpinned LRU value. IPv4 uses 28 bytes and zeroes the unused tail.
+[structs.udp_quote]
+size = 56
+align = 8
+
+[[structs.udp_quote.fields]]
+name = "headers"
+offset = 0
+
+[[structs.udp_quote.fields]]
+name = "received_ns"
+offset = 48

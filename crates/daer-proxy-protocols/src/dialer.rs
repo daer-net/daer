@@ -25,6 +25,7 @@ use crate::transport::TransportLayer;
 use crate::trojan::TrojanConnector;
 use crate::vless::VlessConnector;
 use crate::vmess::VmessConnector;
+use daer_primitives::net::DatagramAdmission;
 
 /// Unified proxy protocol dialer.
 #[derive(Debug, Clone)]
@@ -251,8 +252,6 @@ impl ProxyDialer {
         }
     }
 
-    /// Returns the datagram connector if this protocol carries UDP.
-    ///
     /// Returns the datagram connector when this protocol carries UDP.
     ///
     /// Every protocol in this build has a datagram form. The `Option` remains at the
@@ -267,6 +266,23 @@ impl ProxyDialer {
             Self::Hysteria2(c) => Some(c.datagram_connector()),
             Self::Vless(c) => Some(c.datagram_connector()),
             Self::Vmess(c) => Some(c.datagram_connector()),
+        }
+    }
+
+    /// Apply destination policy before opening a datagram session.
+    pub fn datagram_connector_for(
+        &self,
+        port: u16,
+    ) -> DatagramAdmission<Arc<dyn DatagramConnector>> {
+        match self {
+            Self::Vless(c) => c.datagram_connector_for(port),
+            Self::ShadowSocks(_)
+            | Self::Trojan(_)
+            | Self::AnyTls(_)
+            | Self::Hysteria2(_)
+            | Self::Vmess(_) => self
+                .datagram_connector()
+                .map_or(DatagramAdmission::Unsupported, DatagramAdmission::Forward),
         }
     }
 }

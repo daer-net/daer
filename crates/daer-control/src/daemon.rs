@@ -102,6 +102,51 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+// TCP owns the stop signal. UDP runs independently and must remain alive until then.
+async fn supervise<T>(
+    tcp: impl std::future::Future<Output = Result<T, RelayError>>,
+    udp: impl std::future::Future<Output = Result<(), RelayError>> + Send + 'static,
+) -> Result<(), RelayError> {
+    let mut task = AbortOnDrop::new(tokio::spawn(udp));
+    tokio::select! {
+        result = &mut task.task => {
+            result.map_err(|err| RelayError::Relay(std::io::Error::other(err)))??;
+            Err(RelayError::Relay(std::io::Error::other("UDP relay stopped unexpectedly")))
+        }
+        result = tcp => {
+            task.stop().await;
+            result.map(|_| ())
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn either_relay_failure_ends_supervision_but_shutdown_succeeds() {
+    use std::future::{pending, ready};
+    let failed = || {
+        ready(Err::<(), _>(RelayError::Accept(std::io::Error::other(
+            "injected",
+        ))))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        assert!(
+            supervise(pending::<Result<(), _>>(), failed())
+                .await
+                .is_err()
+        );
+        assert!(
+            supervise(pending::<Result<(), _>>(), ready(Ok(())))
+                .await
+                .is_err()
+        );
+        assert!(supervise(failed(), pending()).await.is_err());
+        assert!(supervise(ready(Ok(())), pending()).await.is_ok());
+    })
+    .await
+    .expect("failed relay must wake the supervisor");
+}
+
 /// A running daemon.
 pub struct Daemon {
     /// The listener the kernel redirects into.
@@ -404,9 +449,6 @@ impl Daemon {
             return Ok(());
         };
 
-        // Both halves need to observe the same shutdown, and a `Future` is not `Clone`, so it is
-        // driven once inside a broadcast: the TCP loop and the datagram relay each hold a
-        // receiver and stop when the sender fires.
         let service = DatagramService {
             ingress: Arc::clone(ingress),
             router: Arc::new(DatagramRouterForGeneration {
@@ -418,46 +460,15 @@ impl Daemon {
                 .as_ref()
                 .map_or_else(|| Arc::new(DatagramCounters::default()), Arc::clone),
         };
-        let signal = Arc::new(tokio::sync::Notify::new());
-        let notify = Arc::clone(&signal);
-        let trigger = async move {
-            shutdown.await;
-            notify.notify_waiters();
-        };
-        let tcp = {
-            let signal = Arc::clone(&signal);
-            async move { signal.notified().await }
-        };
-        // The datagram relay runs in its own task, not inside the `join!` that drives the TCP
-        // accept loop. The two services share a runtime but must not share a task: a slow or
-        // blocking UDP operation must never stop the accept loop from polling `accept(2)`.
-        // TCP is the service that must remain responsive; UDP has its own lifecycle.
-        let udp = {
-            let signal = Arc::clone(&signal);
-            signal.notified_owned()
-        };
-        let port = self.port;
-        let udp_task = AbortOnDrop::new(tokio::spawn(async move {
-            let result = daer_relay::relay::serve_datagrams(
-                service.ingress,
-                service.router,
-                service.options,
-                service.stats,
-                udp,
-            )
-            .await;
-            if let Err(error) = result {
-                daer_observe::warn!(daer_observe::EventCode::DaemonUdpUnavailable,%error, port, "the datagram relay stopped");
-            }
-        }));
-        let (stopped, ()) = tokio::join!(
-            serve_parallel(&self.listener, Arc::clone(&loop_router), &supervisor, tcp),
-            trigger,
+        let udp = daer_relay::relay::serve_datagrams(
+            service.ingress,
+            service.router,
+            service.options,
+            service.stats,
+            std::future::pending(),
         );
-        // The UDP task observes the same notification. Stop it explicitly so an in-flight
-        // datagram operation cannot outlive the daemon's ingress.
-        udp_task.stop().await;
-        stopped?;
+        let tcp = serve_parallel(&self.listener, loop_router, &supervisor, shutdown);
+        supervise(tcp, udp).await?;
         let stats = self.stats();
         daer_observe::info!(
             daer_observe::EventCode::FlowAcceptStopped,
@@ -554,6 +565,10 @@ impl std::fmt::Debug for DatagramRouterForGeneration {
 }
 
 impl daer_relay::DatagramRouter for DatagramRouterForGeneration {
+    fn refusal_epoch(&self) -> (u64, u64) {
+        self.generations.current().router().refusal_epoch()
+    }
+
     fn open_datagram<'a>(
         &'a self,
         facts: FlowFacts,
@@ -568,14 +583,6 @@ impl daer_relay::DatagramRouter for DatagramRouterForGeneration {
                 .router()
                 .open_datagram_with_payload(facts, initial_payload)
                 .await
-                .map_err(|error| match error {
-                    RelayError::Dial { failure, .. } => failure,
-                    other => daer_observe::DialFailure::new(
-                        daer_observe::DialStage::Policy,
-                        daer_observe::diagnostic::codes::INTERNAL,
-                        other.to_string(),
-                    ),
-                })
         })
     }
 }

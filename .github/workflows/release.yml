@@ -21,6 +21,9 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
   # The tag is the version. A release whose artifacts disagree with it is worse than no
   # release, because an upgrade would install a differently versioned binary.
   #
@@ -64,7 +67,7 @@ jobs:
   # Build on glibc 2.35 to keep the binaries usable on older distributions.
   build:
     name: build ${{ matrix.arch }}
-    needs: version
+    needs: [version, verify]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -149,12 +152,56 @@ jobs:
           path: dist/daer-datapath-*-src.tar.gz
           if-no-files-found: error
 
+  lifecycle:
+    needs: build
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          ref: 38486dd24e21bf42ff4c9f8545b90e515c08795e # v0.1.8
+          path: baseline
+      - uses: actions/download-artifact@v5
+        with:
+          name: dist-${{ matrix.arch }}
+          path: candidate
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the previous installation
+        working-directory: baseline
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          cargo build --release --locked -p daer-cli -p daer-drb --bins
+          cargo run --locked -p xtask -- ebpf
+          cargo run --locked -p xtask -- dist --out dist
+      - name: Upgrade and roll back on the disposable runner
+        run: |
+          set -euo pipefail
+          (cd candidate && grep 'linux-gnu.tar.gz$' SHA256SUMS-* | sha256sum --strict --check)
+          sudo ip link add wan type veth peer name labpeer
+          sudo ip link set wan up
+          sudo ip link set labpeer up
+          sudo ip address add 192.0.2.1/24 dev wan
+          sudo sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
+            net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.all.arp_filter=0
+          sudo env DAER_DISPOSABLE_VM=1 timeout -k 10 240 bash tests/fixtures/lifecycle.sh \
+            baseline/dist/*-linux-gnu.tar.gz candidate/*-linux-gnu.tar.gz
+
   publish:
     # Only a tag publishes. A `workflow_dispatch` run builds and verifies the artifacts and
     # stops there: a release needs a tag to attach to, and creating one implicitly would make
     # "the tag is the version" a claim the run cannot check.
     if: github.event_name == 'push' && needs.version.outputs.is_tag == 'true'
-    needs: [build, version]
+    needs: [build, version, lifecycle]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

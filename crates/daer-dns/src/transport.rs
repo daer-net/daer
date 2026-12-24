@@ -50,8 +50,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use netune::{
-    Client, ClientConfig, Connector, DatagramConnector, Method, Pool, RequestHead, SocketConfig,
-    Target, TcpConnector, TlsRouterConnector, UdpConnector,
+    Client, Connector, DatagramConnector, Method, RequestHead, SocketConfig, Target, TcpConnector,
+    TlsRouterConnector, UdpConnector,
 };
 use netune_trace::TraceCollector;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -610,18 +610,17 @@ impl fmt::Debug for HttpsUpstream {
 impl HttpsUpstream {
     fn new(spec: &UpstreamSpec, socket_config: SocketConfig) -> Result<Self, UpstreamError> {
         let common = Common::new(spec, socket_config.clone());
-        let connector = TlsRouterConnector::new(
-            TcpConnector::new()
-                .with_socket_config(socket_config)
-                .with_connect_timeout(Some(common.timeout)),
-        );
         // A redirect on a DNS endpoint is a configuration error, not a hop to follow:
         // silently querying a different host would send the query somewhere the
         // operator did not name.
-        let config = ClientConfig::default().with_max_redirects(0);
+        let client = Client::builder()
+            .socket_config(socket_config)
+            .connect_timeout(Some(common.timeout))
+            .max_redirects(0)
+            .build();
         Ok(Self {
             common,
-            client: Client::new(connector, Pool::default(), config),
+            client,
             path: spec.path.clone(),
         })
     }

@@ -40,7 +40,7 @@
 //!   carries, so it is the peer whose records the node stops encrypting — and it is under this
 //!   test's control, so the assertion is about the tunnel and not about someone's uptime.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -56,29 +56,8 @@ const SHORT_ID: &str = "8e3af67d5ffc09f1";
 /// The body the TLS origin answers, so the assertion is on content and not on a length.
 const BODY: &str = "tls-inside-ok";
 
-/// The `xray` binary, or `None` when the machine has none.
-///
-/// `None` is a *stated skip* (ADR-0007), not a pass: the node is what decides to splice, so a
-/// hand-rolled server here would be this repository's idea of the protocol rather than the
-/// reference implementation's.
-fn xray() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XRAY_BIN") {
-        return Some(PathBuf::from(path));
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("xray"))
-            .find(|candidate| candidate.is_file())
-    })
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("binds an ephemeral port")
-        .local_addr()
-        .expect("has an address")
-        .port()
-}
+use super::protocol_fixture::xray;
+use crate::common::unused_port as free_port;
 
 /// A child process killed when this value drops, so a panic cannot leave a listener behind.
 struct Running {

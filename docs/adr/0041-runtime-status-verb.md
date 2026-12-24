@@ -51,23 +51,23 @@ daer status [--json] [--flow <ID>] [--bundle <DIR>]
 
 1. **`status` is read-only.** It never writes configuration, kernel state, sysctls, routes or
    sockets other than its own client connection. It cannot start, stop or reload the daemon.
-2. **The daemon owns the snapshot.** A `SnapshotSource` aggregate in `daer-control` collects
-   build/version, `run_id`, current and previous generation, policy hash, datapath tier and
-   deferral reasons, listener/topology facts, `ServeStats`, in-flight flows, datagram
-   counters, DNS counters and cache occupancy, health state, provider schedule, and the
-   userspace mirror of the datapath counters.
-3. **Transport is a Unix socket, with a file fallback.**
-   - `/run/daer/control.sock` is a read-only, root-owned (`0600`) Unix stream socket serving
-     the `snapshot` request. `--flow` reads the JSONL event stream and `--bundle` writes the
-     bundle from the client side, so neither needs a second daemon endpoint.
-   - `/run/daer/state.json` is the last snapshot, written atomically. It exists so a
-     post-crash bundle and a `daer status` invocation can still answer when the socket is
-     gone.
-   No TCP listener, no HTTP server, no authentication layer: a network endpoint would be a
-   second service and a new attack surface.
+2. **The daemon owns the snapshot.** Each subsystem owns its counters. The CLI
+   assembles the runtime view with process measurements before readiness and
+   every five seconds. A watch channel holds the latest immutable JSON snapshot.
+   Each request reads that snapshot without walking maps or reading the state file.
+3. **Transport is a Unix socket, with a file fallback.** The read-only
+   `/run/daer/control.sock` serves the `snapshot` request. The daemon also tries
+   to replace `/run/daer/state.json` atomically with the same bytes. A failed write
+   leaves the socket usable. The status and administrative sockets have independent
+   limits of 16 active handlers each, a five-second handler deadline and a six-second
+   client timeout. This bounds stalled readers while keeping inspection available
+   when administration is busy. Flow lookup and bundle creation run on the client.
+
 4. **`--json` is the automation contract.** The human output is a rendering of the same
-   snapshot; every field in the human output exists in JSON. An external collector consumes
-   `daer status --json`; the daemon embeds no exporter.
+   snapshot. The daemon timestamps samples with `sampled_at_ms`. The client adds
+   `snapshot_source` (`socket` or `file`) and `snapshot_age_ms` (null when unknown).
+   Combining `--json` with `--bundle` still yields a single JSON document on stdout.
+
 5. **`--flow <ID>` reads one record from the flight recorder** and prints every observed
    event for that flow/session, in order. The bundle does not copy the configuration, so the
    command does not invent a replay invocation; if the same generation is still serving, the

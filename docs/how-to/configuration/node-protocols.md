@@ -44,6 +44,16 @@ Fields:
 | `[node.security]` | `none`, `tls`, or `reality`. |
 | `[node.transport]` | `tcp` (default) or `ws`. |
 
+With `xtls-rprx-vision`, daer carries UDP over XUDP and drops UDP/443 locally.
+No extra routing rule is needed. For local or on-link clients, the optional
+[`daer run --udp-reject`](../../reference/cli.md#21-run--run-the-daemon) can
+return port unreachable for eligible protocol denials. An explicit block stays silent. Applications that support TCP fallback can retry over TCP.
+Use `xtls-rprx-vision-udp443` to carry UDP/443 over XUDP as well. Both variants send
+the same Vision flow to the server. With no flow, VLESS uses classic UDP framing.
+
+The datagram counters in `daer status` count routing blocks and protocol refusals under
+`dropped_policy`. Session failures appear under `dropped_failed`.
+
 TLS instead of REALITY:
 
 ```toml
@@ -207,10 +217,12 @@ password = "cry_me_a_r1ver"
 ```
 
 - `ports` is the reference port-union syntax: `"443"`, `"443,8443"`, `"20000-30000"`, `"all"`.
-- `[node.port-hopping]` is separate from the port set. The reference floor is 5 seconds;
+- `[node.port-hopping]` rotates the local source port. The destination stays
+  fixed for the connection. The minimum interval is 5 seconds and
   `min-interval` must not exceed `max-interval`.
-- `congestion` is `bbr`, `cubic`, `new-reno`, or `brutal`. `brutal` requires at least one
-  bandwidth hint.
+- `congestion` is `bbr`, `cubic`, `new-reno`, or `brutal`. Set a positive
+  `up-mbps` for `brutal`. Choose a rate the server accepts because its reply
+  cannot lower the configured send window. `down-mbps` advertises receive capacity.
 - `pin-sha256` is the SHA-256 of the server's leaf certificate, in hex. It is an additional
   check, not a replacement for the chain.
 - `[node.quic].max-stream-receive-window` and `max-conn-receive-window` are refused rather than

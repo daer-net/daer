@@ -146,7 +146,7 @@ mkdir -p "$here/headers"
 bpftool btf dump file /sys/kernel/btf/vmlinux format c > "$here/headers/vmlinux.h"
 
 clang -O2 -g -Wall -Werror -Wno-missing-declarations \
-    -target bpf \
+    -target bpf -mcpu=v3 \
     -D__TARGET_ARCH_"$bpf_arch" \
     -DMAX_MATCH_SET_LEN="${MAX_MATCH_SET_LEN:-1024}" \
     -I "$here" \
@@ -565,6 +565,7 @@ mod tests {
     fn the_datapath_script_uses_the_compiler_flags_the_build_task_uses() {
         for flag in [
             "-target bpf",
+            crate::BPF_CPU_FLAG,
             "-D__TARGET_ARCH_",
             "-DMAX_MATCH_SET_LEN=",
             "-Werror",

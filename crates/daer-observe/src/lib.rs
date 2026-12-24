@@ -39,6 +39,7 @@
 //! The generated event module lives in [`generated`]; `cargo xtask events --check` is the
 //! mechanism that keeps it in sync with the catalog.
 
+pub mod capacity;
 pub mod counters;
 pub mod diagnostic;
 pub mod ids;
@@ -102,11 +103,12 @@ macro_rules! error {
 macro_rules! __event {
     ($level:ident, $code:expr, $($args:tt)*) => {{
         let __daer_code = $code;
-        $crate::__tracing::$level!(
-            event = __daer_code.as_str(),
-            code = __daer_code.as_str(),
-            $($args)*
-        );
-        $crate::counters::record(__daer_code);
+        if $crate::counters::record_and_admit(__daer_code) {
+            $crate::__tracing::$level!(
+                event = __daer_code.as_str(),
+                code = __daer_code.as_str(),
+                $($args)*
+            );
+        }
     }};
 }

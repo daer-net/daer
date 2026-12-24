@@ -121,7 +121,8 @@ fn the_daemon_survives_a_hangup_and_publishes_a_new_generation() {
     let mut daemon = Daemon { child };
     let pid = daemon.child.id();
 
-    // Wait for the serving line, or for a reason the daemon could not start.
+    // Signal at the earlier listening event, before daemon.ready. Delaying this
+    // until readiness would hide signals lost while publishing the initial state.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut log = Vec::new();
     let mut serving = false;
@@ -140,10 +141,7 @@ fn the_daemon_survives_a_hangup_and_publishes_a_new_generation() {
                     );
                     return;
                 }
-                if log
-                    .last()
-                    .is_some_and(|l| l.contains("listening for redirected flows"))
-                {
+                if log.last().is_some_and(|l| l.contains("daemon.listening")) {
                     serving = true;
                     break;
                 }
@@ -169,6 +167,7 @@ fn the_daemon_survives_a_hangup_and_publishes_a_new_generation() {
     // Give the reload a generous window, then require both liveness and a published generation.
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut reloaded = false;
+    let mut ready = false;
     while Instant::now() < deadline {
         if let Ok(Some(status)) = daemon.child.try_wait() {
             panic!(
@@ -179,7 +178,8 @@ fn the_daemon_survives_a_hangup_and_publishes_a_new_generation() {
         }
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
-                let reloaded_here = line.contains("reloaded") && line.contains("gen2");
+                ready |= line.contains("daemon.ready");
+                let reloaded_here = line.contains("generation.reloaded") && line.contains("gen2");
                 let panicked = line.contains("Cannot start a runtime from within a runtime")
                     || line.contains("panicked");
                 log.push(line);
@@ -204,6 +204,7 @@ fn the_daemon_survives_a_hangup_and_publishes_a_new_generation() {
         "the daemon is gone after SIGHUP; log:\n{}",
         log.join("\n")
     );
+    assert!(ready, "queued reload must run after readiness: {log:?}");
     assert!(
         reloaded,
         "SIGHUP did not publish a new generation; log:\n{}",

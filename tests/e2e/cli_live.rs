@@ -315,6 +315,20 @@ fn status_elect_and_sigterm_form_one_live_contract() {
     let snapshot: serde_json::Value =
         serde_json::from_slice(&status.stdout).expect("status --json is JSON");
     assert_eq!(snapshot["schema"], 1, "the snapshot must be versioned");
+    assert_eq!(snapshot["snapshot_source"], "socket");
+    assert!(snapshot["snapshot_age_ms"].is_u64());
+    // Falsifier: absent kernel telemetry must not report a healthy zero.
+    let capacity = &snapshot["capacity"];
+    assert!(
+        capacity["process"]["rss_kib"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(capacity["process"]["fds"].as_u64().is_some_and(|n| n > 0));
+    assert!(capacity["tcp"]["limit"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(capacity["tcp"]["denied"], 0);
+    assert_eq!(capacity.get("bpf_failures"), Some(&serde_json::Value::Null));
+    assert!(snapshot["event_suppressed"].is_object());
     assert_eq!(
         snapshot["pid"], pid,
         "the snapshot must name the daemon it came from"
@@ -431,10 +445,8 @@ fn status_elect_and_sigterm_form_one_live_contract() {
 /// `control_netns_lifecycle`.
 #[test]
 fn sigterm_removes_the_private_ingress() {
-    if std::env::var_os("DAER_NETNS_TEST").is_none() {
-        eprintln!(
-            "skipping: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns daer0"
-        );
+    if std::env::var("DAER_NETNS_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns daer0");
         return;
     }
     set_host_prerequisites();

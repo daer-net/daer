@@ -67,6 +67,9 @@ pub struct Supervisor {
 #[derive(Debug)]
 struct Inner {
     flows: AtomicUsize,
+    peak: AtomicUsize,
+    denied: AtomicUsize,
+    capacity: usize,
     /// Set once graceful shutdown begins so task abortions from `runtime.shutdown_timeout`
     /// do not pollute abnormal-end metrics or warning logs.
     shutting_down: AtomicBool,
@@ -79,9 +82,16 @@ impl Supervisor {
     /// Creates a supervisor with fresh counters.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_capacity(4096)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Arc::new(Inner {
                 flows: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                denied: AtomicUsize::new(0),
+                capacity,
                 shutting_down: AtomicBool::new(false),
                 idle: Notify::new(),
                 metrics: Metrics::default(),
@@ -132,6 +142,7 @@ impl Supervisor {
         self.spawn_inner(None, flow);
     }
 
+    /// At capacity the future is dropped unpolled and exhaustion is counted.
     /// Runs a flow as an independent task and attributes an abnormal end to `flow_id`.
     ///
     /// The data path uses this form. A plain [`Self::spawn`] is kept for test doubles that
@@ -148,7 +159,25 @@ impl Supervisor {
     where
         F: Future<Output = Relayed> + Send + 'static,
     {
-        self.inner.flows.fetch_add(1, Ordering::AcqRel);
+        // Reserve before spawning so concurrent accepts share the same hard limit.
+        let Ok(previous) =
+            self.inner
+                .flows
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count < self.inner.capacity).then_some(count + 1)
+                })
+        else {
+            self.inner.denied.fetch_add(1, Ordering::Relaxed);
+            self.inner.metrics.record_exhaustion();
+            daer_observe::warn!(
+                daer_observe::EventCode::FlowCapacityReached,
+                flow_id = flow_id.map(|id| id.to_string()),
+                limit = self.inner.capacity,
+                "TCP admission limit reached"
+            );
+            return;
+        };
+        self.inner.peak.fetch_max(previous + 1, Ordering::Relaxed);
         let guard = FlowGuard {
             inner: Arc::clone(&self.inner),
             flow_id,
@@ -162,6 +191,16 @@ impl Supervisor {
             guard.completed = true;
             relayed
         });
+    }
+
+    /// Ceiling, peak occupancy and refusals at the supervisor, independent of OS accept errors.
+    #[must_use]
+    pub fn admission(&self) -> Admission {
+        Admission {
+            limit: self.inner.capacity,
+            peak: self.inner.peak.load(Ordering::Relaxed),
+            denied: self.inner.denied.load(Ordering::Relaxed),
+        }
     }
 
     /// Number of flows currently running.
@@ -190,6 +229,14 @@ impl Supervisor {
             idle.await;
         }
     }
+}
+
+/// Cumulative admission statistics for the supervisor lifetime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admission {
+    pub limit: usize,
+    pub peak: usize,
+    pub denied: usize,
 }
 
 impl Default for Supervisor {
@@ -242,6 +289,36 @@ impl Drop for FlowGuard {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn admission_rejects_only_while_full() {
+        // Falsifier: a saturated supervisor polls the extra future or loses its slot.
+        let supervisor = Supervisor::with_capacity(1);
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        supervisor.spawn(async {
+            let _ = wait.await;
+            Relayed::default()
+        });
+        supervisor
+            .handle()
+            .spawn(async { panic!("over-capacity flow executed") });
+        assert_eq!(supervisor.in_flight(), 1);
+        assert_eq!(supervisor.metrics().snapshot().exhausted, 1);
+        assert_eq!(
+            supervisor.admission(),
+            Admission {
+                limit: 1,
+                peak: 1,
+                denied: 1
+            }
+        );
+        release.send(()).expect("release");
+        supervisor.drain().await;
+        supervisor.spawn(async { Relayed::default() });
+        assert_eq!(supervisor.in_flight(), 1);
+        supervisor.drain().await;
+        assert_eq!(supervisor.metrics().snapshot().exhausted, 1);
+    }
 
     #[test]
     fn an_idle_supervisor_reports_nothing_in_flight() {

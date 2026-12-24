@@ -74,13 +74,29 @@ pub async fn run(options: StatusOptions) -> anyhow::Result<()> {
     if let Some(view) = options.view {
         return print_view(view, options.sub.as_deref(), options.json).await;
     }
-    let snapshot = read_snapshot().await?;
+    let mut snapshot = read_snapshot().await?;
+    let source = match snapshot.source {
+        Source::Socket => "socket",
+        Source::File => "file",
+    };
+    let age = snapshot
+        .value
+        .get("sampled_at_ms")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|at| timestamp_ms()?.checked_sub(at));
+    let object = snapshot
+        .value
+        .as_object_mut()
+        .context("invalid status snapshot")?;
+    object.insert("snapshot_source".into(), source.into());
+    object.insert("snapshot_age_ms".into(), age.into());
 
     if let Some(directory) = options.bundle {
         let path = write_bundle(&directory, &snapshot)?;
-        println!("wrote incident bundle to {}", path.display());
         if options.json {
             println!("{}", snapshot.value);
+        } else {
+            println!("wrote incident bundle to {}", path.display());
         }
         return Ok(());
     }
@@ -92,6 +108,15 @@ pub async fn run(options: StatusOptions) -> anyhow::Result<()> {
 
     print_human(&snapshot);
     Ok(())
+}
+
+pub(crate) fn timestamp_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
 }
 
 /// The state path, with a test/deployment override.
@@ -130,6 +155,10 @@ async fn read_snapshot() -> anyhow::Result<Snapshot> {
 }
 
 async fn read_socket() -> anyhow::Result<serde_json::Value> {
+    tokio::time::timeout(std::time::Duration::from_secs(6), fetch_snapshot()).await?
+}
+
+async fn fetch_snapshot() -> anyhow::Result<serde_json::Value> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut stream = tokio::net::UnixStream::connect(socket_path()).await?;
@@ -467,6 +496,9 @@ fn print_human(snapshot: &Snapshot) {
     println!("  run        : {}", get("/run_id"));
     println!("  pid        : {}", get("/pid"));
     println!("  uptime     : {}s", get("/uptime_secs"));
+    if let Some(age) = value["snapshot_age_ms"].as_u64() {
+        println!("  sample age : {age} ms");
+    }
     println!("  generation : {}", get("/generation/id"));
     println!("  policy     : {}", get("/generation/policy_hash"));
     println!("  rules      : {}", get("/generation/rules"));
@@ -488,6 +520,54 @@ fn print_human(snapshot: &Snapshot) {
         get("/dns/misses"),
         get("/dns/upstream_errors"),
     );
+    if let Some(capacity) = value.get("capacity") {
+        println!(
+            "  process    : rss_kib={} fds={} bpf_failures={}",
+            get("/capacity/process/rss_kib"),
+            get("/capacity/process/fds"),
+            get("/capacity/bpf_failures")
+        );
+        println!(
+            "  tcp slots  : {}/{} peak={} denied={}",
+            get("/flows/in_flight"),
+            get("/capacity/tcp/limit"),
+            get("/capacity/tcp/peak"),
+            get("/capacity/tcp/denied")
+        );
+        if capacity
+            .get("udp")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            println!(
+                "  udp peers  : {}/{} peak={} session_drops={} worker_drops={}",
+                get("/datagram/active_sessions"),
+                get("/capacity/udp/session_limit"),
+                get("/capacity/udp/peak_sessions"),
+                get("/capacity/udp/session_drops"),
+                get("/capacity/udp/worker_drops")
+            );
+        }
+        for (label, path) in [
+            ("udp work", "/udp/workers"),
+            ("dns tcp", "/dns/tcp"),
+            ("dns udp", "/dns/udp"),
+        ] {
+            if let Some(load) = capacity.pointer(path) {
+                println!(
+                    "  {label:11}: {}/{} peak={} saturations={}",
+                    load["current"], load["limit"], load["peak"], load["saturations"]
+                );
+            }
+        }
+    }
+    if let Some(groups) = value
+        .get("event_suppressed")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (group, count) in groups {
+            println!("  suppressed : {group}={count}");
+        }
+    }
     println!(
         "  events     : {} counter(s) incremented",
         value
@@ -496,12 +576,20 @@ fn print_human(snapshot: &Snapshot) {
             .map_or(0, serde_json::Map::len)
     );
     println!(
-        "  datagram   : sessions={} to_upstream={} to_client={} dropped_full={} dropped_failed={}",
+        "  datagram   : sessions={} to_upstream={} to_client={} dropped_full={} dropped_policy={} dropped_failed={}",
         get("/datagram/sessions_opened"),
         get("/datagram/to_upstream"),
         get("/datagram/to_client"),
         get("/datagram/dropped_full"),
+        get("/datagram/dropped_policy"),
         get("/datagram/dropped_failed"),
+    );
+    println!(
+        "  udp reject : enabled={} submitted={} suppressed={} failed={}",
+        get("/datapath/udp_reject"),
+        get("/datagram/reject_submitted"),
+        get("/datagram/reject_suppressed"),
+        get("/datagram/reject_failed"),
     );
     if let Some(warnings) = value
         .pointer("/generation/warnings")
@@ -515,20 +603,16 @@ fn print_human(snapshot: &Snapshot) {
     }
 }
 
-/// Removes the status socket on shutdown.
-pub fn remove_socket() {
-    let _ = std::fs::remove_file(socket_path());
-}
-
 /// Binds the read-only status socket and serves the last snapshot.
 ///
 /// The daemon calls this once. A failure is not fatal: `daer status` falls back to the state
 /// file, which is exactly the path a crash leaves behind. The socket is root-owned and
 /// `0600`; there is no network listener and no authentication layer to get wrong.
-pub fn spawn_socket() -> Option<tokio::task::JoinHandle<()>> {
+pub fn spawn_socket(
+    snapshots: tokio::sync::watch::Receiver<std::sync::Arc<str>>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let socket_path = socket_path();
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = match std::os::unix::net::UnixListener::bind(&socket_path) {
+    let listener = match crate::local_rpc::bind_private(&socket_path) {
         Ok(listener) => listener,
         Err(error) => {
             daer_observe::debug!(
@@ -540,49 +624,20 @@ pub fn spawn_socket() -> Option<tokio::task::JoinHandle<()>> {
             return None;
         }
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+    crate::local_rpc::spawn(listener, "status", move |stream| {
+        let snapshot = std::sync::Arc::clone(&snapshots.borrow());
+        serve_snapshot(stream, snapshot)
+    })
+}
+
+async fn serve_snapshot(mut stream: tokio::net::UnixStream, snapshot: std::sync::Arc<str>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut request = [0; b"snapshot\n".len()];
+    if stream.read_exact(&mut request).await.is_err() || &request != b"snapshot\n" {
+        let _ = stream.write_all(b"{\"error\":\"unknown request\"}\n").await;
+        return;
     }
-    if listener.set_nonblocking(true).is_err() {
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
-            return;
-        };
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                continue;
-            };
-            tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-                let mut request = [0u8; 64];
-                let Ok(read) = stream.read(&mut request).await else {
-                    return;
-                };
-                if !request[..read].starts_with(b"snapshot") {
-                    let _ = stream.write_all(b"{\"error\":\"unknown request\"}\n").await;
-                    return;
-                }
-                match std::fs::read(state_path()) {
-                    Ok(mut snapshot) => {
-                        snapshot.push(b'\n');
-                        let _ = stream.write_all(&snapshot).await;
-                    }
-                    Err(error) => {
-                        let body = serde_json::json!({
-                            "error": "state snapshot is not readable",
-                            "path": state_path().display().to_string(),
-                            "detail": error.to_string(),
-                        });
-                        let _ = stream.write_all(body.to_string().as_bytes()).await;
-                    }
-                }
-            });
-        }
-    }))
+    let _ = stream.write_all(snapshot.as_bytes()).await;
 }
 
 fn write_bundle(directory: &Path, snapshot: &Snapshot) -> anyhow::Result<PathBuf> {
@@ -632,6 +687,22 @@ fn write_bundle(directory: &Path, snapshot: &Snapshot) -> anyhow::Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn snapshot_command_requires_the_complete_line() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for (suffix, valid) in [(b"shot\n", true), (b"shot!", false)] {
+            let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
+            client.write_all(b"snap").await.unwrap();
+            let task = tokio::spawn(serve_snapshot(server, "{}".into()));
+            tokio::task::yield_now().await;
+            client.write_all(suffix).await.unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).await.unwrap();
+            task.await.unwrap();
+            assert_eq!(reply == "{}", valid);
+        }
+    }
 
     #[test]
     fn the_snapshot_paths_are_the_documented_ones() {

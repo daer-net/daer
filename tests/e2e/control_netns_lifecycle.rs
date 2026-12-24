@@ -48,9 +48,9 @@ fn set_host_prerequisites() {
 
 #[test]
 fn prepare_and_drop_the_private_ingress() {
-    if std::env::var_os("DAER_NETNS_TEST").is_none() {
+    if std::env::var("DAER_NETNS_TEST").as_deref() != Ok("1") {
         eprintln!(
-            "skipping: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns \
+            "skipped: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns \
              daer0ns and daer0/daer0peer"
         );
         return;
@@ -162,9 +162,9 @@ fn prepare_and_drop_the_private_ingress() {
 /// and `systemctl restart` turns a short teardown race into a start-limit failure.
 #[test]
 fn prepare_waits_for_a_pair_the_kernel_is_still_releasing() {
-    if std::env::var_os("DAER_NETNS_TEST").is_none() {
+    if std::env::var("DAER_NETNS_TEST").as_deref() != Ok("1") {
         eprintln!(
-            "skipping: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns \
+            "skipped: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns \
              daer0ns and daer0/daer0peer"
         );
         return;
@@ -233,8 +233,8 @@ fn prepare_waits_for_a_pair_the_kernel_is_still_releasing() {
 /// It does not prove `bpf_sk_assign` delivery; that needs the privileged datapath e2e.
 #[tokio::test(flavor = "current_thread")]
 async fn the_transparent_listener_binds_inside_the_namespace() {
-    if std::env::var_os("DAER_NETNS_TEST").is_none() {
-        eprintln!("skipping: set DAER_NETNS_TEST=1 in a disposable namespace");
+    if std::env::var("DAER_NETNS_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set DAER_NETNS_TEST=1 in a disposable namespace");
         return;
     }
     let _serial = serialise_netns_test();

@@ -21,7 +21,7 @@
 //!
 //! # The fixture
 //!
-//! One `xray` process, one config, four inbounds: plaintext VLESS, VLESS+TLS, VLESS+TLS+Vision,
+//! One `xray` process, one config, five inbounds: plaintext VLESS, VLESS+TLS, VLESS+TLS+Vision,
 //! and VLESS+TLS+WebSocket (with and without Vision). Each inbound's user points at a local TCP
 //! echo server this test runs, so a successful round trip proves the whole stack rather than the
 //! handshake alone.
@@ -35,119 +35,21 @@
 //! The test skips **with a reason** (ADR-0007: a skip that states why is a fact; a pass that
 //! proved nothing is a lie). `XRAY_BIN` first, so a developer can point at `../Xray-core/xray`.
 
-use std::io::Write as _;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
+use super::protocol_fixture::{Xray, certificate, echo_server, udp_echo_server, xray};
+use crate::common::{Scratch, unused_port as free_port};
 use daer_proxy_protocols::{DialerOptions, ProxyDialer};
+use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const UUID: &str = "df4af3d0-030e-4062-baa6-eb9dd45298ef";
-
-/// The `xray` binary, or `None` when the machine has none.
-fn xray() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XRAY_BIN") {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("xray"))
-        .find(|candidate| candidate.is_file())
-}
-
-/// A port nobody is listening on, obtained by letting the kernel choose one.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("binds an ephemeral port")
-        .local_addr()
-        .expect("has an address")
-        .port()
-}
-
-/// The certificate a TLS inbound presents, generated once per run.
-///
-/// Self-signed and thrown away: the node's identity is not what this test is about, and every
-/// dial below sets `allow-insecure` so the chain is irrelevant.
-fn certificate() -> (String, String) {
-    // Keyed on a counter rather than the pid: two tests in one process would otherwise share the
-    // directory, and a rerun in a fresh process would point at a path the previous run removed.
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("daer-layer-matrix-{}-{index}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("creates a temp dir");
-    let cert = dir.join("cert.pem");
-    let key = dir.join("key.pem");
-    let status = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=lab.example.com",
-            "-keyout",
-        ])
-        .arg(&key)
-        .arg("-out")
-        .arg(&cert)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match status {
-        Ok(status) if status.success() => {}
-        _ => panic!(
-            "this test needs `openssl` on PATH to mint the fixture's certificate; without it the \
-             TLS rows cannot be exercised at all"
-        ),
-    }
-    (
-        cert.to_string_lossy().into_owned(),
-        key.to_string_lossy().into_owned(),
-    )
-}
-
-/// A local TCP echo server, so a successful round trip proves the whole stack.
-async fn echo_server() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds");
-    let address = listener.local_addr().expect("has an address");
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let mut buffer = [0u8; 1024];
-                loop {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(read) => {
-                            if stream.write_all(&buffer[..read]).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    address
-}
 
 /// The `xray` config that carries every combination this test exercises.
 ///
 /// One inbound per row, all pointing at `echo`, so the round trip is the assertion.
 #[allow(clippy::too_many_arguments)]
 fn config(
-    _echo: SocketAddr,
+    udp_redirect: SocketAddr,
     cert: &str,
     key: &str,
     plaintext: u16,
@@ -232,67 +134,17 @@ fn config(
       }}
     }}
   ],
+  "routing": {{ "rules": [
+    {{ "type": "field", "network": "udp", "port": "443", "outboundTag": "udp443" }}
+  ] }},
   "outbounds": [
-    {{ "tag": "freedom", "protocol": "freedom", "settings": {{ "finalRules": [{{ "action": "allow" }}] }} }}
+    {{ "tag": "freedom", "protocol": "freedom", "settings": {{ "finalRules": [{{ "action": "allow" }}] }} }},
+    {{ "tag": "udp443", "protocol": "freedom", "settings": {{
+      "redirect": "{udp_redirect}", "finalRules": [{{ "action": "allow" }}]
+    }} }}
   ]
 }}"#
     )
-}
-
-/// A running `xray` fixture.
-struct Xray {
-    child: Child,
-}
-
-impl Drop for Xray {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Starts `xray` on `config`, waiting until every port answers.
-///
-/// The wait is a connect loop rather than a sleep: a fixed sleep is either too short (a flaky
-/// test) or too long (a slow suite), and the ports answering is exactly the condition the test
-/// needs.
-fn start(xray: &PathBuf, config: &str, ports: &[u16]) -> Xray {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "daer-layer-matrix-{}-{index}-cfg",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("creates a temp dir");
-    let path = dir.join("config.json");
-    let mut file = std::fs::File::create(&path).expect("creates the config");
-    file.write_all(config.as_bytes())
-        .expect("writes the config");
-
-    let child = Command::new(xray)
-        .args(["run", "-c"])
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawns xray");
-
-    let fixture = Xray { child };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for port in ports {
-        loop {
-            if TcpStream::connect(("127.0.0.1", *port)).is_ok() {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "xray never listened on port {port} (config at {})",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    fixture
 }
 
 /// Dials `authority` through `link` and asserts an echo round trip.
@@ -328,7 +180,7 @@ async fn assert_round_trip(link: &str, authority: &str, label: &str) {
 async fn every_layer_combination_carries_a_round_trip() {
     let Some(xray) = xray() else {
         eprintln!(
-            "skipping every_layer_combination_carries_a_round_trip: no `xray` binary on PATH and \
+            "skipped: every_layer_combination_carries_a_round_trip: no `xray` binary on PATH and \
              XRAY_BIN unset. This is the test that proves the layer matrix works, so a green run \
              without it proves nothing about the wire."
         );
@@ -336,15 +188,17 @@ async fn every_layer_combination_carries_a_round_trip() {
     };
 
     let echo = echo_server().await;
-    let (cert, key) = certificate();
+    let files = Scratch::new("matrix");
+    let (cert, key) = certificate(&files);
     let plaintext = free_port();
     let tls = free_port();
     let tls_vision = free_port();
     let ws = free_port();
     let ws_vision = free_port();
 
-    let fixture = start(
+    let fixture = Xray::start(
         &xray,
+        files,
         &config(echo, &cert, &key, plaintext, tls, tls_vision, ws, ws_vision),
         &[plaintext, tls, tls_vision, ws, ws_vision],
     );
@@ -430,18 +284,20 @@ async fn a_security_layer_the_node_does_not_have_fails_rather_than_silently_succ
     // matrix would prove nothing. This dials the *plaintext* inbound with `security=tls`, which
     // must fail — a plaintext VLESS listener answers a TLS ClientHello with a VLESS rejection.
     let Some(xray) = xray() else {
-        eprintln!("skipping a_security_layer_the_node_does_not_have_fails: no `xray` binary.");
+        eprintln!("skipped: a_security_layer_the_node_does_not_have_fails: no `xray` binary.");
         return;
     };
     let echo = echo_server().await;
-    let (cert, key) = certificate();
+    let files = Scratch::new("matrix");
+    let (cert, key) = certificate(&files);
     let plaintext = free_port();
     let tls = free_port();
     let tls_vision = free_port();
     let ws = free_port();
     let ws_vision = free_port();
-    let _fixture = start(
+    let _fixture = Xray::start(
         &xray,
+        files,
         &config(echo, &cert, &key, plaintext, tls, tls_vision, ws, ws_vision),
         &[plaintext, tls, tls_vision, ws, ws_vision],
     );
@@ -467,4 +323,120 @@ async fn a_security_layer_the_node_does_not_have_fails_rather_than_silently_succ
     let link =
         format!("vless://{UUID}@127.0.0.1:{plaintext}?encryption=none&security=none&type=tcp");
     assert_round_trip(&link, &format!("{echo}"), "control vless/none/tcp").await;
+}
+
+// Poll recv first, like the relay's reply pump. A shared stream mutex would stall
+// the first send until timeout, even though sequential send/recv would pass.
+async fn assert_udp_echo(session: &dyn netune::DatagramTransport, payload: &[u8]) {
+    let mut buf = [0; 256];
+    let (received, sent) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; session.recv(&mut buf), session.send(payload))
+    })
+    .await
+    .expect("concurrent UDP send and receive must complete");
+    assert_eq!(sent.expect("send"), payload.len());
+    assert_eq!(&buf[..received.expect("receive")], payload);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vision_carries_udp_over_xudp_and_refuses_udp443_by_policy() {
+    let Some(xray) = xray() else {
+        eprintln!(
+            "skipped: vision_carries_udp_over_xudp_and_refuses_udp443_by_policy: no `xray` binary."
+        );
+        return;
+    };
+
+    let udp_echo = udp_echo_server().await;
+    let files = Scratch::new("matrix");
+    let (cert, key) = certificate(&files);
+    let plaintext = free_port();
+    let tls = free_port();
+    let tls_vision = free_port();
+    let ws = free_port();
+    let ws_vision = free_port();
+    let _fixture = Xray::start(
+        &xray,
+        files,
+        &config(
+            udp_echo, &cert, &key, plaintext, tls, tls_vision, ws, ws_vision,
+        ),
+        &[plaintext, tls, tls_vision, ws, ws_vision],
+    );
+
+    let options = DialerOptions::new(None, Duration::from_secs(5));
+    let link = format!(
+        "vless://{UUID}@127.0.0.1:{tls_vision}?encryption=none&security=tls\
+         &sni=lab.example.com&allowInsecure=1&type=tcp&flow=xtls-rprx-vision"
+    );
+    let dialer = ProxyDialer::from_link(&link, options.clone()).expect("vision link parses");
+
+    use daer_primitives::net::DatagramAdmission;
+    assert!(matches!(
+        dialer.datagram_connector_for(443),
+        DatagramAdmission::Denied
+    ));
+    let recorder = netune_trace::TraceCollector::disabled();
+    let direct_err = dialer
+        .datagram_connector()
+        .expect("VLESS has datagram connector")
+        .connect("127.0.0.1:443", &recorder)
+        .await
+        .expect_err("direct connect to UDP/443 under plain Vision must also be refused");
+    assert!(
+        direct_err.to_string().contains("UDP/443"),
+        "expected UDP/443 policy refusal, got: {direct_err}"
+    );
+
+    // Non-443 UDP travels over XUDP (`Command::Mux` + `mux.cool`) through real Xray.
+    let DatagramAdmission::Forward(connector) = dialer.datagram_connector_for(udp_echo.port())
+    else {
+        panic!("Vision must carry non-443 UDP");
+    };
+    let established = connector
+        .connect(&udp_echo.to_string(), &recorder)
+        .await
+        .expect("XUDP session opens against real xray");
+
+    // Send two datagrams to exercise both `New` (with GlobalID) and `Keep` frames.
+    for payload in [b"xudp-first-frame".as_slice(), b"xudp-second-keep"] {
+        assert_udp_echo(established.datagrams.as_ref(), payload).await;
+    }
+
+    // `xtls-rprx-vision-udp443` opts out of the UDP/443 policy refusal and carries UDP
+    // over XUDP as well.
+    let vision_udp443_link = format!(
+        "vless://{UUID}@127.0.0.1:{tls_vision}?encryption=none&security=tls\
+         &sni=lab.example.com&allowInsecure=1&type=tcp&flow=xtls-rprx-vision-udp443"
+    );
+    let vision_udp443 = ProxyDialer::from_link(&vision_udp443_link, options.clone())
+        .expect("vision-udp443 link parses");
+    // Only a UDP/443 destination matches the fixture's redirect to the ephemeral echo port.
+    let DatagramAdmission::Forward(connector) = vision_udp443.datagram_connector_for(443) else {
+        panic!("Vision UDP443 must carry UDP/443");
+    };
+    let udp443_established = connector
+        .connect("127.0.0.1:443", &recorder)
+        .await
+        .expect("vision-udp443 XUDP session opens against real xray");
+    assert_udp_echo(udp443_established.datagrams.as_ref(), b"vision-udp443-xudp").await;
+
+    // Control: `flow = "none"` carries classic VLESS `Command::Udp` with lazy response header.
+    let plain_tls_link = format!(
+        "vless://{UUID}@127.0.0.1:{tls}?encryption=none&security=tls\
+         &sni=lab.example.com&allowInsecure=1&type=tcp"
+    );
+    let plain_tls =
+        ProxyDialer::from_link(&plain_tls_link, options).expect("plain tls link parses");
+    let DatagramAdmission::Forward(connector) = plain_tls.datagram_connector_for(udp_echo.port())
+    else {
+        panic!("classic VLESS must carry UDP");
+    };
+    let plain_established = connector
+        .connect(&udp_echo.to_string(), &recorder)
+        .await
+        .expect("classic VLESS UDP session opens against real xray");
+    for payload in [b"vless-udp-1".as_slice(), b"vless-udp-2"] {
+        assert_udp_echo(plain_established.datagrams.as_ref(), payload).await;
+    }
 }

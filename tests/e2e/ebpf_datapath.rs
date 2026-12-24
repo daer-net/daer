@@ -544,7 +544,7 @@ fn load_test_object(path: &std::path::Path) -> LoadOutcome {
 /// Prints the skip reason and returns, for the `LoadOutcome::NoPrivilege` case.
 fn skip_without_privilege(reason: &str) {
     eprintln!(
-        "skipping: the kernel refused the test object for want of a capability.\n  {reason}\n\
+        "skipped: the kernel refused the test object for want of a capability.\n  {reason}\n\
          Run the `e2e` test binary as root with `--include-ignored --nocapture`."
     );
 }
@@ -555,7 +555,7 @@ fn param() -> RuntimeParam {
         device_ifindex: 1,
         netns_id: 0,
         peer_mac: [0x02, 0, 0, 0, 0, 0x01],
-        padding_after_mac: [0, 0],
+        feedback_port: 0,
         use_redirect_peer: false,
         has_bpf_get_current_task: true,
         datapath_generation: 41,

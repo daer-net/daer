@@ -16,6 +16,8 @@ pub const IPV4_MAPPED_PREFIX: [u8; 4] = IPV4_MAPPED_WORD.to_be_bytes();
 pub mod map {
     pub const OUTBOUND_CONNECTIVITY: &str = "outbound_connectivity_map";
     pub const LISTEN_SOCKET: &str = "listen_socket_map";
+    pub const UDP_QUOTES: &str = "udp_quotes";
+    pub const QUOTE_SEQUENCE: &str = "quote_sequence";
     pub const REDIRECT_TRACK: &str = "redirect_track";
     pub const DEVICE_IFINDEX: &str = "daer_ifindex_map";
     pub const ROUTING_HANDOFF: &str = "routing_handoff_map";
@@ -33,9 +35,11 @@ pub mod map {
     pub const PERCPU_SCRATCH: &str = "percpu_scratch_map";
 
     /// Every map the object must contain.
-    pub const ALL: [&str; 17] = [
+    pub const ALL: [&str; 19] = [
         OUTBOUND_CONNECTIVITY,
         LISTEN_SOCKET,
+        UDP_QUOTES,
+        QUOTE_SEQUENCE,
         REDIRECT_TRACK,
         DEVICE_IFINDEX,
         ROUTING_HANDOFF,
@@ -67,8 +71,10 @@ pub mod map {
     ];
 
     /// Every shared map: flow state that deliberately survives a reload.
-    pub const SHARED: [&str; 9] = [
+    pub const SHARED: [&str; 11] = [
         LISTEN_SOCKET,
+        UDP_QUOTES,
+        QUOTE_SEQUENCE,
         REDIRECT_TRACK,
         DEVICE_IFINDEX,
         COOKIE_PID,
@@ -452,6 +458,16 @@ pub mod layout {
             ("dport", 34),
             ("l4proto", 36),
         ];
+    }
+    /// `struct udp_quote`.
+    pub mod udp_quote {
+        /// The declared size, in bytes.
+        pub const SIZE: usize = 56;
+        /// The declared alignment, in bytes.
+        pub const ALIGN: usize = 8;
+
+        /// `(field name, byte offset)` for every field.
+        pub const FIELDS: [(&str, usize); 2] = [("headers", 0), ("received_ns", 48)];
     }
 }
 
@@ -874,6 +890,23 @@ mod tests {
             layout::tuples_key::SIZE % layout::tuples_key::ALIGN,
             0,
             "struct tuples_key: size must be a multiple of its alignment"
+        );
+        assert!(
+            layout::udp_quote::FIELDS
+                .iter()
+                .any(|(n, o)| *n == "headers" && *o == 0),
+            "struct udp_quote must declare headers at offset 0"
+        );
+        assert!(
+            layout::udp_quote::FIELDS
+                .iter()
+                .any(|(n, o)| *n == "received_ns" && *o == 48),
+            "struct udp_quote must declare received_ns at offset 48"
+        );
+        assert_eq!(
+            layout::udp_quote::SIZE % layout::udp_quote::ALIGN,
+            0,
+            "struct udp_quote: size must be a multiple of its alignment"
         );
     }
 }

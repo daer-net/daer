@@ -55,6 +55,7 @@ pub struct ObjectReport {
 pub struct Capabilities {
     pub bpf: bool,
     pub net_admin: bool,
+    pub net_raw: bool,
     /// `CAP_PERFMON` enables the verifier's `allow_ptr_leaks`, which the
     /// variable-offset packet parser needs (IPv4 IHL, IPv6 extension headers).
     pub perfmon: bool,
@@ -69,7 +70,7 @@ impl Capabilities {
     /// A read-only probe: it does not attempt a `bpf()` call to find out, because a refused
     /// syscall cannot distinguish "no capability" from "`unprivileged_bpf_disabled`" and the
     /// two need different fixes. Bit 39 is `CAP_BPF`, bit 38 is
-    /// `CAP_PERFMON`, bit 21 is `CAP_SYS_ADMIN`, bit 12 is `CAP_NET_ADMIN`
+    /// `CAP_PERFMON`, bit 21 is `CAP_SYS_ADMIN`, bit 13 is `CAP_NET_RAW`, bit 12 is `CAP_NET_ADMIN`
     /// (`include/uapi/linux/capability.h`).
     #[must_use]
     pub fn detect() -> Self {
@@ -79,11 +80,12 @@ impl Capabilities {
                 status
                     .lines()
                     .find(|line| line.starts_with("CapEff:"))
-                    .and_then(|line| line["CapEff:".len()..].trim().parse::<u64>().ok())
+                    .and_then(|line| u64::from_str_radix(line["CapEff:".len()..].trim(), 16).ok())
             })
             .unwrap_or(0);
         Self {
             bpf: effective & (1 << 39) != 0,
+            net_raw: effective & (1 << 13) != 0,
             net_admin: effective & (1 << 12) != 0,
             perfmon: effective & (1 << 38) != 0,
             sys_admin: effective & (1 << 21) != 0,
@@ -178,7 +180,7 @@ pub fn planned_param(socket_mark: Option<u32>) -> daer_ebpf::RuntimeParam {
         device_ifindex: 0,
         netns_id: 0,
         peer_mac: [0; 6],
-        padding_after_mac: [0, 0],
+        feedback_port: 0,
         use_redirect_peer: false,
         has_bpf_get_current_task: true,
         datapath_generation: 1,
@@ -200,11 +202,14 @@ pub fn device_pair_present() -> (bool, bool) {
 
 /// Names why the privileged phase cannot run here, if it cannot.
 #[must_use]
-pub fn privileged_blocker(capabilities: Capabilities) -> Option<String> {
-    if capabilities.can_attach_datapath() {
+pub fn privileged_blocker(capabilities: Capabilities, udp_reject: bool) -> Option<String> {
+    if capabilities.can_attach_datapath() && (!udp_reject || capabilities.net_raw) {
         return None;
     }
     let mut missing = Vec::new();
+    if udp_reject && !capabilities.net_raw {
+        missing.push("CAP_NET_RAW");
+    }
     if !capabilities.bpf {
         missing.push("CAP_BPF");
     }

@@ -130,7 +130,7 @@ one it is has to be stated rather than inferred from the presence of a table (AD
 | `server` | string | Remote server hostname or IP address. |
 | `port` | integer | Port number (1-65535). |
 | `uuid` | string | Client user ID (UUID). |
-| `flow` | string | Flow framing: `"xtls-rprx-vision"`, `"xtls-rprx-vision-udp443"`. Optional. |
+| `flow` | string | Optional. `"xtls-rprx-vision"` drops UDP/443 locally and carries other UDP over XUDP. `"xtls-rprx-vision-udp443"` also carries UDP/443. See [VLESS](../how-to/configuration/node-protocols.md). |
 | `transport` | table | `type = "tcp"` (default) or `type = "ws"` with `path`/`host`. Optional. |
 | `[node.security]` | table | The security layer. `type = "none"` (default), `"tls"`, or `"reality"`. |
 
@@ -254,7 +254,7 @@ allow-insecure = false
 | `ports` | string | One port, a list, or a range: `"443"`, `"443,20000-20010"`, `"all"`. |
 | `password` | string | Authentication password. |
 | `[node.tls]` | table | `sni`, `allow-insecure`, `pin-sha256`. |
-| `[node.bandwidth]` | table | `up-mbps`, `down-mbps`. Required by `brutal`. |
+| `[node.bandwidth]` | table | `up-mbps`, `down-mbps`. Only `up-mbps` is required by `brutal`. |
 | `[node.quic]` | table | QUIC windows, `max-idle-timeout`, `keep-alive-period`, `congestion`, PMTU/GSO switches. |
 | `[node.port-hopping]` | table | `interval`, `min-interval`, `max-interval`; the floor is 5s. |
 | `[node.obfs]` | table | `type = "salamander"` or `"gecko"` plus its password. |
@@ -605,11 +605,11 @@ the reference cannot carry is a load-time error that names the layer:
 `hysteria2` (ADR-0029) keeps its layers separate: `[node.tls]` for the intrinsic TLS leg,
 `[node.bandwidth]` for `up-mbps`/`down-mbps`, `[node.quic]` for windows, timeouts, congestion
 (`bbr`, `cubic`, `new-reno`, `brutal`) and PMTU/GSO switches, `[node.port-hopping]` for the hop
-schedule, and `[node.obfs]` for `salamander`/`gecko`. `brutal` needs a bandwidth hint; a hop
+schedule, and `[node.obfs]` for `salamander`/`gecko`. `brutal` requires positive `up-mbps`. A hop
 interval shorter than 5 s is refused; and `[node.quic].max-stream-receive-window` /
 `max-conn-receive-window` are refused rather than ignored, because netune's flow control has no
 growing window — set the `init-*-receive-window` keys instead. netune probes the path with
 DPLPMTUD by default; `disable-path-mtu-discovery = true` turns that off and keeps datagrams at
-the 1200-byte QUIC floor. The owned engine has no GSO, so `disable-segmentation-offload` is
+the 1200-byte QUIC packet floor. The datagram payload budget is smaller after framing. The owned engine has no GSO, so `disable-segmentation-offload` is
 already satisfied and is accepted for reference compatibility.
 

@@ -49,19 +49,15 @@ pub struct AuthOutcome {
     pub server_rx: Option<u64>,
 }
 
-/// The HTTP/3 connection the authentication opened, driven by `netune_http3::H3Client`.
-pub type H3Session = H3Client;
-
-/// Authenticates this client over the QUIC connection using HTTP/3.
-///
-/// Returns the session handle with the outcome: the caller must keep it alive, because it is what
-/// keeps the HTTP/3 connection (and with it the server's stream dispatcher) alive.
+/// HTTP/3 owns the connection only for the auth exchange. Its background
+/// driver reads QUIC datagrams as HTTP/3 frames. Hysteria uses the raw QUIC
+/// datagram queue after authentication, so the driver must retire here.
 pub async fn authenticate(
     conn: &netune_quic::owned::Connection,
     password: &str,
     rx_bps: u64,
     collector: &TraceCollector,
-) -> Result<(AuthOutcome, H3Session), ProxyProtocolError> {
+) -> Result<AuthOutcome, ProxyProtocolError> {
     let trace = collector.is_enabled().then(|| collector.clone());
     let mut h3 = H3Client::new(conn, trace)
         .await
@@ -107,13 +103,10 @@ pub async fn authenticate(
 
     let udp_enabled = header_bool(&response, "hysteria-udp");
     let server_rx = header_rx(&response);
-    Ok((
-        AuthOutcome {
-            udp_enabled,
-            server_rx,
-        },
-        h3,
-    ))
+    Ok(AuthOutcome {
+        udp_enabled,
+        server_rx,
+    })
 }
 
 /// Reads a boolean header, defaulting to `true`.

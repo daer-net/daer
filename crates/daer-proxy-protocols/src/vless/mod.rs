@@ -38,6 +38,7 @@
 pub mod connector;
 pub mod response;
 pub mod vision;
+mod xudp;
 
 pub use connector::VlessConnector;
 
@@ -53,6 +54,11 @@ const VERSION: u8 = 0;
 pub enum Command {
     Tcp,
     Udp,
+    /// `RequestCommandMux` (`0x03`): multiplexed `mux.cool` / XUDP stream.
+    ///
+    /// Unlike TCP and UDP, a Mux request header omits the destination port and address;
+    /// each sub-session carries its own target inside the `mux.cool` frame metadata.
+    Mux,
 }
 
 impl Command {
@@ -60,6 +66,7 @@ impl Command {
         match self {
             Self::Tcp => 0x01,
             Self::Udp => 0x02,
+            Self::Mux => 0x03,
         }
     }
 }
@@ -170,15 +177,13 @@ pub enum Flow {
     None,
     /// `xtls-rprx-vision`, spelled exactly as the reference spells it.
     Vision,
-    /// `xtls-rprx-vision-udp443`: Vision, with UDP/443 allowed through the flow.
+    /// `xtls-rprx-vision-udp443`: Vision, with UDP/443 allowed through XUDP.
     ///
-    /// The difference is entirely on the **server**: the reference's inbound reads the account's
-    /// `flow` string and, for plain `xtls-rprx-vision`, rejects a UDP destination on port 443
-    /// (`outbound.go`: "XTLS rejected UDP/443 traffic"). The client's request bytes are identical
-    /// either way — the flag lives in the server's account, not in the addons — so this variant
-    /// changes no client-side encoding. It exists so a node's declared flow is *represented*
-    /// rather than flattened to [`Self::Vision`], which would make `daer check --nodes` report a
-    /// different flow from the one the operator wrote.
+    /// On the wire, both Vision variants declare `xtls-rprx-vision` in VLESS addons (the
+    /// `-udp443` suffix is a client policy opt-in, not an addons string). For UDP, plain
+    /// [`Self::Vision`] refuses port 443 at the client policy boundary so QUIC falls back to
+    /// TCP, whereas [`Self::VisionUdp443`] carries UDP/443 over XUDP alongside other UDP
+    /// ports.
     VisionUdp443,
 }
 
@@ -191,9 +196,18 @@ impl Flow {
         matches!(self, Self::Vision | Self::VisionUdp443)
     }
 
+    /// The client applies this port policy to every UDP payload, including non-QUIC traffic.
+    ///
+    /// Applications with TCP fallback can retry after a drop. The opt-in flow
+    /// permits UDP/443 over XUDP without changing the VLESS addons.
+    #[must_use]
+    pub const fn refuses_udp_port(self, port: u16) -> bool {
+        matches!(self, Self::Vision) && port == daer_primitives::net::HTTPS_PORT
+    }
+
     /// The addons value a request declares.
     ///
-    /// Both Vision variants declare `xtls-rprx-vision`: the `-udp443` suffix is a server account
+    /// Both Vision variants declare `xtls-rprx-vision`: the `-udp443` suffix is a client policy
     /// setting, and sending it in the addons would make a reference node reject the session.
     #[must_use]
     pub const fn addons_name(self) -> Option<&'static str> {
@@ -250,8 +264,6 @@ pub struct Request<'a> {
 ///
 /// Returns a message when the authority cannot be classified or is too long.
 pub fn encode_request(request: &Request<'_>) -> Result<Vec<u8>, ProxyProtocolError> {
-    let (address, port) =
-        Address::parse(request.authority).map_err(ProxyProtocolError::UnsupportedLink)?;
     let addons = request.flow.addons();
     let mut header = Vec::with_capacity(1 + 16 + 1 + addons.len() + 1 + 2 + 1 + 32);
     header.push(VERSION);
@@ -259,9 +271,13 @@ pub fn encode_request(request: &Request<'_>) -> Result<Vec<u8>, ProxyProtocolErr
     header.push(addons.len() as u8);
     header.extend_from_slice(&addons);
     header.push(request.command.byte());
-    // `PortThenAddress`, not `AddressThenPort`: see this module's header comment.
-    header.extend_from_slice(&port.to_be_bytes());
-    address.encode(&mut header);
+    if request.command != Command::Mux {
+        let (address, port) =
+            Address::parse(request.authority).map_err(ProxyProtocolError::UnsupportedLink)?;
+        // `PortThenAddress`, not `AddressThenPort`: see this module's header comment.
+        header.extend_from_slice(&port.to_be_bytes());
+        address.encode(&mut header);
+    }
     Ok(header)
 }
 
@@ -419,10 +435,7 @@ mod tests {
 
     #[test]
     fn both_vision_variants_declare_the_same_addons_but_report_their_own_name() {
-        // `-udp443` is a *server account* setting: the reference's inbound reads the account's
-        // `flow` and, for plain `xtls-rprx-vision`, rejects a UDP destination on port 443. The
-        // client's request bytes are identical either way, and sending the suffixed name in the
-        // addons would make a reference node reject the session.
+        // Only the local UDP policy changes. Both requests declare the same Vision flow.
         let base = Request {
             uuid: UUID,
             command: Command::Tcp,
@@ -459,5 +472,39 @@ mod tests {
         })
         .expect_err("256 bytes cannot fit a u8 length");
         assert!(error.to_string().contains("255"), "{error}");
+    }
+
+    #[test]
+    fn mux_request_header_omits_destination_and_preserves_flow() {
+        let header = encode_request(&Request {
+            uuid: UUID,
+            command: Command::Mux,
+            flow: Flow::None,
+            authority: "",
+        })
+        .expect("mux header encodes without authority");
+        assert_eq!(header.len(), 19);
+        assert_eq!(header[0], VERSION);
+        assert_eq!(&header[1..17], &UUID);
+        assert_eq!(header[17], 0, "no flow configured");
+        assert_eq!(header[18], 0x03, "CMD Mux");
+        for flow in [Flow::Vision, Flow::VisionUdp443] {
+            let vision = encode_request(&Request {
+                uuid: UUID,
+                command: Command::Mux,
+                flow,
+                authority: "127.0.0.1:443",
+            })
+            .expect("Vision mux");
+            assert_eq!(&vision[17..], b"\x12\x0a\x10xtls-rprx-vision\x03");
+        }
+    }
+
+    #[test]
+    fn vision_refuses_udp_443_while_vision_udp443_and_none_allow_it() {
+        assert!(Flow::Vision.refuses_udp_port(443));
+        assert!(!Flow::Vision.refuses_udp_port(53));
+        assert!(!Flow::VisionUdp443.refuses_udp_port(443));
+        assert!(!Flow::None.refuses_udp_port(443));
     }
 }

@@ -2,6 +2,10 @@ use super::*;
 
 use test_support::Scratch;
 
+fn test_flow(source: &str, destination: &str, domain: Option<&str>) -> RouteFlow {
+    parse_route_target(source, Some(destination), None, domain.map(str::to_owned)).unwrap()
+}
+
 #[test]
 fn elect_cli_forms_are_validated() {
     assert!(Cli::try_parse_from(["daer", "elect"]).is_ok());
@@ -80,7 +84,7 @@ fn the_reference_example_validates() {
 
     // ADR-0006/ADR-0007: a configuration whose group can select no node must *say so*, and
     // the shipped example is exactly that shape — its nodes are commented out on purpose, so
-    // `daer explain` reports an empty group instead of pretending. What this asserts is the
+    // `daer route` reports an empty group instead of pretending. What this asserts is the
     // diagnostic, not a silent success: the failure mode being guarded against is a default
     // policy that selects nothing **without** anyone noticing.
     let resolution = block_on(daer_control::load_resolved(&config)).expect("resolves");
@@ -286,17 +290,20 @@ action = "proxy"
 
     let explanation = block_on(explain(
         &config,
-        "10.0.0.2:40000",
-        "93.184.216.34:443",
-        None,
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
     ))
     .expect("explains");
     assert_eq!(explanation.rule, Some(0));
     assert_eq!(explanation.rule_text, "dport(443) -> proxy");
     assert_eq!(&*explanation.outbound.name, "proxy");
 
-    let explanation =
-        block_on(explain(&config, "10.0.0.2:40000", "93.184.216.34:80", None)).expect("explains");
+    let explanation = block_on(explain(
+        &config,
+        test_flow("10.0.0.2:40000", "93.184.216.34:80", None),
+        FlowProtocol::Tcp,
+    ))
+    .expect("explains");
     assert_eq!(explanation.rule, None, "the fallback decided");
     assert_eq!(&*explanation.outbound.name, "direct");
 }
@@ -314,11 +321,10 @@ fn route_explain_reports_an_empty_group_as_a_failure() {
         );
     let error = block_on(explain_route(
         &config,
-        "10.0.0.2:40000".parse().expect("source"),
-        "93.184.216.34:443".parse().expect("destination"),
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
         false,
         false,
-        None,
     ))
     .expect_err("an empty group must not exit 0");
     let message = format!("{error:#}");
@@ -338,11 +344,10 @@ fn route_explain_reports_a_blocked_flow_as_a_failure() {
 
     let error = block_on(explain_route(
         &config,
-        "10.0.0.2:40000".parse().expect("source"),
-        "93.184.216.34:443".parse().expect("destination"),
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
         false,
         false,
-        None,
     ))
     .expect_err("a blocked flow must not exit 0");
     assert!(error.to_string().contains("blocked"), "{error}");
@@ -356,8 +361,12 @@ fn route_explain_why_reports_every_rule_and_predicate() {
             b"[routing]\ndefault = \"direct\"\n[[routing.rule]]\nname = \"https-block\"\nmatch = \"dport(443)\"\naction = \"block\"\n[[routing.rule]]\nname = \"tcp-direct\"\nmatch = \"l4proto(tcp)\"\naction = \"direct\"\n",
         );
 
-    let explanation =
-        block_on(explain(&config, "10.0.0.2:40000", "93.184.216.34:80", None)).expect("explains");
+    let explanation = block_on(explain(
+        &config,
+        test_flow("10.0.0.2:40000", "93.184.216.34:80", None),
+        FlowProtocol::Tcp,
+    ))
+    .expect("explains");
     let rendered = explanation.trace.to_string();
     assert!(rendered.contains("rule 0 [skipped]"), "{rendered}");
     assert!(rendered.contains("dport(443)"), "{rendered}");
@@ -457,9 +466,8 @@ action = "proxy"
 
     let explanation = block_on(explain(
         &config,
-        "10.0.0.2:40000",
-        "93.184.216.34:443",
-        None,
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
     ))
     .expect("explains");
     let selected = explanation.selected.clone().expect("a node is selected");
@@ -541,9 +549,8 @@ default = "proxy"
     // Explain route verification
     let explanation = block_on(explain(
         &config,
-        "10.0.0.2:40000",
-        "93.184.216.34:443",
-        None,
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
     ))
     .expect("explains");
     let selected = explanation.selected.expect("node selected");
@@ -656,9 +663,8 @@ default = "direct"
     );
     let explanation = block_on(explain(
         &config,
-        "10.0.0.2:40000",
-        "93.184.216.34:443",
-        None,
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
     ))
     .expect("explains");
     assert!(explanation.selected.is_none(), "direct picks no node");
@@ -671,71 +677,13 @@ fn route_explain_refuses_a_configuration_that_cannot_run() {
     let config = dir.write_private("config.toml", b"[routing]\ndefault = \"nope\"\n");
     let error = block_on(explain_route(
         &config,
-        "10.0.0.2:40000".parse().expect("source"),
-        "93.184.216.34:443".parse().expect("destination"),
+        test_flow("10.0.0.2:40000", "93.184.216.34:443", None),
+        FlowProtocol::Tcp,
         false,
         false,
-        None,
     ))
     .expect_err("must not explain a configuration it cannot run");
     assert!(format!("{error:#}").contains("not declared"), "{error:#}");
-}
-
-#[test]
-fn removed_verbs_name_their_replacement() {
-    // ADR-0015: a stale script must be told what to change. `unknown subcommand` is
-    // indistinguishable from a typo, and the operator's next move would be diffing
-    // `--help` against the script.
-    for (verb, expected) in [
-        ("config", "daer check"),
-        ("explain", "daer route"),
-        ("node", "[[subscription]]"),
-        ("dns", "daer run"),
-        ("rule", "daer-drb"),
-    ] {
-        let error = block_on(async { cli_error(verb).await });
-        let message = format!("{error:#}");
-        assert!(
-            message.contains(verb) && message.contains(expected),
-            "`daer {verb}` must name {expected:?}: {message}"
-        );
-    }
-}
-
-/// Drives the real parser so the assertion is about the shipped surface, not a copy.
-///
-/// A hand-built `Command` would pass even if `main` stopped routing the verb, which is the
-/// only thing this test exists to check.
-async fn cli_error(verb: &str) -> anyhow::Error {
-    let cli = Cli::try_parse_from(["daer", verb, "whatever"]).expect("the verb still parses");
-    let result: anyhow::Result<()> = match cli.command {
-        Command::Config { .. } => Err(removed_verb(
-            "config",
-            "`daer check` answers \"will this run\"; the sample and the schema are \
-                 `daer schema` and the repository's daer.example.toml",
-        )),
-        Command::Explain { .. } => Err(removed_verb(
-            "explain",
-            "`daer route <TARGET>` resolves routing decisions (e.g. `daer route bilibili.com` or `daer route 1.1.1.1`)",
-        )),
-        Command::Node { .. } => Err(removed_verb(
-            "node",
-            "declare a `[[subscription]]` (daer parses links at runtime) or use an external \
-                 subscription converter",
-        )),
-        Command::Dns { .. } => Err(removed_verb(
-            "dns",
-            "`daer run` serves DNS when `dns.bind` or `[dns.fake-ip]` asks for it, and \
-                 `daer check` reports every unusable upstream",
-        )),
-        Command::Rule { .. } => Err(removed_verb(
-            "rule",
-            "the DRB producer is `daer-drb`: `daer-drb compile`, `daer-drb decompile`, \
-                 `daer-drb inspect`, `daer-drb test`",
-        )),
-        other => panic!("{other:?} is not a removed verb"),
-    };
-    result.expect_err("a removed verb must not succeed")
 }
 
 #[test]
@@ -780,16 +728,19 @@ action = "direct"
     assert_eq!(report.rules, 1);
 
     // 1. IP match: 192.168.100.42 -> direct
-    let exp = block_on(explain(&config, "10.0.0.1:1234", "192.168.100.42:80", None))
-        .expect("explains ip");
+    let exp = block_on(explain(
+        &config,
+        test_flow("10.0.0.1:1234", "192.168.100.42:80", None),
+        FlowProtocol::Tcp,
+    ))
+    .expect("explains ip");
     assert_eq!(&*exp.outbound.name, "direct");
 
     // 2. Domain match: portal.corp.lan -> direct
     let exp = block_on(explain(
         &config,
-        "10.0.0.1:1234",
-        "1.1.1.1:80",
-        Some("portal.corp.lan"),
+        test_flow("10.0.0.1:1234", "1.1.1.1:80", Some("portal.corp.lan")),
+        FlowProtocol::Tcp,
     ))
     .expect("explains domain");
     assert_eq!(&*exp.outbound.name, "direct");
@@ -797,11 +748,10 @@ action = "direct"
     // 3. Fallback: other.com -> block
     let err = block_on(explain_route(
         &config,
-        "10.0.0.1:1234".parse().unwrap(),
-        "1.1.1.1:80".parse().unwrap(),
+        test_flow("10.0.0.1:1234", "1.1.1.1:80", Some("other.com")),
+        FlowProtocol::Tcp,
         false,
         false,
-        Some("other.com"),
     ))
     .expect_err("must report blocked flow");
     assert!(err.to_string().contains("blocked"));
@@ -843,4 +793,41 @@ fn parse_route_target_supports_classic_four_tuple() {
     assert_eq!(flow.source.to_string(), "192.168.1.10:41234");
     assert_eq!(flow.destination.to_string(), "93.184.216.34:443");
     assert_eq!(flow.domain.as_deref(), Some("example.com"));
+}
+
+#[test]
+fn active_feedback_is_opt_in_and_requires_a_datapath_and_raw_sockets() {
+    let parse = |extra: &[&str]| {
+        Cli::try_parse_from(["daer", "run"].into_iter().chain(extra.iter().copied()))
+    };
+    assert!(matches!(
+        parse(&[]).unwrap().command,
+        Command::Run {
+            udp_reject: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse(&["--udp-reject", "--dry-run"]).unwrap().command,
+        Command::Run {
+            udp_reject: true,
+            ..
+        }
+    ));
+    assert!(parse(&["--udp-reject", "--no-datapath"]).is_err());
+    let mut caps = preflight::Capabilities {
+        net_admin: true,
+        net_raw: false,
+        sys_admin: true,
+        perfmon: true,
+        bpf: true,
+    };
+    assert!(preflight::privileged_blocker(caps, false).is_none());
+    assert!(
+        preflight::privileged_blocker(caps, true)
+            .unwrap()
+            .contains("CAP_NET_RAW")
+    );
+    caps.net_raw = true;
+    assert!(preflight::privileged_blocker(caps, true).is_none());
 }

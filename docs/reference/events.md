@@ -38,7 +38,7 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `dryrun.kernel_equivalent` | `info` | kernel policy is equivalent | `generation` | — | — | — |
 | `dryrun.kernel_deferral` | `warn` | kernel policy is a full deferral | `generation`, `reasons` | `dryrun.kernel_deferral` | `dryrun.kernel_deferral` | Every flow is handed to userspace; rewrite the named predicates or accept the relay hop. |
 | `dryrun.kernel_partitioned` | `info` | kernel policy is partitioned | `generation`, `reasons` | — | — | — |
-| `dryrun.listen` | `info` | would listen for redirected flows | `so_mark`, `control_plane_pid` | — | — | — |
+| `dryrun.listen` | `info` | would listen for redirected flows | `udp_reject`, `so_mark`, `control_plane_pid` | — | — | — |
 | `dryrun.interfaces` | `info` | would attach to these interfaces | `lan`, `wan` | — | — | — |
 | `dryrun.host_sysctl_missing` | `warn` | host sysctl prerequisite is not met | `error` | `dryrun.host_sysctl_missing` | `dryrun.host_sysctl_missing` | Run `daer check --dry-run` on the host that will serve traffic; a real run would refuse to start. |
 | `dryrun.no_datapath` | `warn` | no datapath | — | `dryrun.no_datapath` | `dryrun.no_datapath` | Nothing is redirected into the transparent port; do not use this mode to serve traffic. |
@@ -91,6 +91,8 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `flow.datagram_table_full` | `warn` | datagram dropped: session table full | `flow_id`, `source`, `destination`, `max_sessions` | `flow.datagram_table_full` | `flow.datagram_table_full` | Concurrent UDP sessions reached max_sessions; check for idle session pressure or UDP floods. |
 | `flow.datagram_reaped` | `debug` | reaped idle datagram sessions | `reaped` | — | — | — |
 | `flow.datagram_ingress_failed` | `trace` | ingress datagram failed; continuing | `error` | — | — | — |
+| `flow.datagram_policy_drop` | `debug` | datagram dropped by policy | `flow_id`, `generation`, `source`, `destination`, `reason` | — | — | — |
+| `flow.datagram_feedback_failed` | `debug` | cannot submit datagram rejection | `flow_id`, `error` | — | — | — |
 | `flow.datagram_rejected` | `debug` | dropped a datagram that was not redirected | `reject` | — | — | — |
 | `flow.datagram_refusal_suppressed` | `trace` | suppressed repeated datagram refusal | `flow_id`, `source`, `destination` | — | — | — |
 | `flow.datagram_forward_failed` | `warn` | datagram forward failed | `flow_id`, `destination`, `error` | `flow.datagram_forward_failed` | `flow.datagram_forward_failed` | The upstream leg failed; check the node and the UDP transport. |
@@ -150,6 +152,12 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `election.override_pruned` | `warn` | election override no longer names a valid candidate | `election`, `node` | `election.override_pruned` | `election.override_pruned` | Run `daer status --elections`; the election now follows its configured rule. |
 | `election.socket_failed` | `warn` | could not bind the runtime election admin socket | `path`, `error` | `election.socket_failed` | `election.socket_failed` | Check that /run/daer is writable and that the daemon user owns it; daer elect and the live status views need this socket. |
 | `election.node_cooldown` | `warn` | node entered passive cooldown after consecutive dial failures | `election`, `node`, `consecutive_failures`, `cooldown_ms`, `error_code` | `election.node_cooldown` | `election.node_cooldown` | The node failed consecutive live flow dials and is temporarily deprioritized; verify connectivity to the node or wait for active probes to recover it. |
+| `flow.capacity_reached` | `warn` | TCP admission limit reached | `flow_id`, `limit` | `flow.capacity_reached` | `flow.capacity_reached` | Check live TCP flows and peak concurrency before changing capacity. |
+| `flow.datagram_workers_full` | `warn` | datagram worker limit reached | `flow_id`, `limit` | `flow.datagram_workers_full` | `flow.datagram_workers_full` | Check pending UDP sends and local replies separately from the session table. |
+| `dns.workers_full` | `warn` | DNS listener paused at capacity | `transport`, `limit` | `dns.workers_full` | `dns.workers_full` | Check DNS worker occupancy, upstream latency and idle TCP clients. This counts pauses, not dropped queries. |
+| `daemon.local_rpc_timeout` | `warn` | local request timed out | `endpoint` | `daemon.local_rpc_timeout` | `daemon.local_rpc_timeout` | Check for local clients that do not send a complete request or consume a response. |
+| `daemon.local_rpc_failed` | `warn` | local socket service failed | `endpoint`, `error` | `daemon.local_rpc_failed` | `daemon.local_rpc_failed` | Check local socket permissions, descriptor use and request task failures. |
+| `flow.hysteria_reply_queue_full` | `warn` | Hysteria 2 UDP reply queue full | `session_id`, `limit` | `flow.hysteria_reply_queue_full` | `flow.hysteria_reply_queue_full` | Check whether the local client is draining UDP replies and inspect the relay load. |
 
 ## How to read this table
 

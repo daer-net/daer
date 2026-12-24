@@ -8,7 +8,7 @@
 //! the same nextest invocation as every other integration test, and it cannot quietly stop
 //! being part of CI.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -117,6 +117,38 @@ fn every_ignored_test_names_its_prerequisite() {
 }
 
 #[test]
+fn runtime_skips_use_the_marker_checked_by_privileged_gates() {
+    let unrecognized = |line: &str| line.contains("\"skipping") || line.contains("\"skipped ");
+    assert!(unrecognized(r#"eprintln!("skipping: no capability")"#));
+    assert!(!unrecognized(r#"eprintln!("skipped: no capability")"#));
+    for file in rust_files(&workspace_path("tests/e2e")) {
+        let text = fs::read_to_string(&file).expect("read fixture");
+        for line in text.lines() {
+            assert!(
+                !unrecognized(line),
+                "{} must use `skipped: `: {line}",
+                file.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn default_build_includes_both_shipped_binaries() {
+    let metadata = cargo_metadata();
+    let members = metadata["workspace_default_members"].as_array().unwrap();
+    let packages = metadata["packages"].as_array().unwrap();
+    for name in ["daer-cli", "daer-drb"] {
+        assert!(
+            packages
+                .iter()
+                .any(|package| package["name"] == name && members.contains(&package["id"])),
+            "missing {name} from root build"
+        );
+    }
+}
+
+#[test]
 fn ci_runs_both_harness_layers() {
     let workflow =
         fs::read_to_string(workspace_path(CI_WORKFLOW)).expect("CI workflow is readable");
@@ -139,6 +171,8 @@ fn ci_builds_and_verifies_the_release_artifacts() {
     let workflow =
         fs::read_to_string(workspace_path(CI_WORKFLOW)).expect("CI workflow is readable");
     for needle in [
+        "workflow_call:",
+        "sudo sh tests/fixtures/delivery.sh",
         "package:",
         "-- dist",
         "tar -C /tmp/install -xzf",
@@ -152,7 +186,15 @@ fn ci_builds_and_verifies_the_release_artifacts() {
     }
     let release = fs::read_to_string(workspace_path(".github/workflows/release.yml"))
         .expect("the release workflow is readable");
-    for needle in ["tags: [\"v*\"]", "-- dist", "softprops/action-gh-release"] {
+    for needle in [
+        "tags: [\"v*\"]",
+        "-- dist",
+        "softprops/action-gh-release",
+        "uses: ./.github/workflows/ci.yml",
+        "needs: [version, verify]",
+        "needs: [build, version, lifecycle]",
+        "tests/fixtures/lifecycle.sh",
+    ] {
         assert!(
             release.contains(needle),
             "the release workflow does not contain {needle:?}"
@@ -312,17 +354,4 @@ fn collect(directory: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
-}
-
-/// A convenience used by other modules that need the per-package metadata map.
-#[allow(dead_code)]
-pub fn packages_by_name() -> BTreeMap<String, serde_json::Value> {
-    let metadata = cargo_metadata();
-    let mut packages = BTreeMap::new();
-    for package in metadata["packages"].as_array().into_iter().flatten() {
-        if let Some(name) = package["name"].as_str() {
-            packages.insert(name.to_owned(), package.clone());
-        }
-    }
-    packages
 }

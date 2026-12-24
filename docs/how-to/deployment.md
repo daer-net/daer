@@ -549,8 +549,8 @@ WantedBy=multi-user.target
 `UMask=0077` is not cosmetic: `/etc/daer/persist.d` contains subscription links,
 `/var/lib/daer/incidents` contains redacted flow evidence, and `/run/daer` contains the
 status/event stream. The daemon also sets `0600` on the files it writes and `0700` on those
-directories, so a foreground run has the same property; the package and install script
-tighten artifacts created by an older build.
+directories by default. Delegated admin access changes only the runtime directory
+and the admin socket as described below.
 
 ### Upgrading from a pre-TCX 0.0.x build
 
@@ -588,7 +588,9 @@ Environment=DAER_ADMIN_GROUP=daer-admin
 The group and the environment variable are both required: systemd must make the daemon a
 member of the group so it can chown the socket without `CAP_CHOWN`, and the daemon only
 switches the socket to `0660 root:daer-admin` when `DAER_ADMIN_GROUP` names that group.
-There is no world-writable mode. The broad `/run/daer/control.sock` remains `0600 root:root`
+The daemon grants that group search access to `/run/daer` (mode `0710`).
+Members can reach the named admin socket but cannot list the directory.
+Snapshots and event logs stay at `0600`. The broad `/run/daer/control.sock` remains `0600 root:root`
 and read-only (ADR-0041, ADR-0047). The daemon persists overrides to
 `/var/lib/daer/elections.json`; `StateDirectory=daer` already makes that path writable under
 `ProtectSystem=strict`.
@@ -743,3 +745,29 @@ Be aware before trusting it with traffic:
   independent IPv4/IPv6 Fake-IP pools. IPv6-only operation still depends on the host having
   IPv6 forwarding and a default route; the daemon configures both best-effort and reports a
   missing IPv6 ingress path at `WARN` without taking IPv4 down.
+
+### Optional UDP rejection
+
+For clients on the daemon host or a directly connected LAN, [UDP rejection](../adr/0060-udp-rejection-feedback.md)
+can shorten the wait for TCP fallback when a selected protocol declines UDP/443.
+The default installation keeps these denials silent. Explicit rule blocks always stay silent.
+
+Use a daemon and eBPF object from the same build. For a manual run add
+`--udp-reject` to the existing command. For the shipped systemd unit, use a
+service drop-in with the following settings. Preserve any local changes to
+`ExecStart` and the existing capability lists. The two additive lines extend
+the shipped lists. Grant this permission only on hosts that need the feature.
+
+```ini
+[Service]
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+ExecStart=
+ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o --shutdown-timeout 5 --udp-reject
+```
+
+Restart the service after reloading systemd. Check `datapath.udp_reject` in
+`daer status --json` and [interpret the counters](../reference/cli.md#21-run--run-the-daemon)
+after a test request. Startup fails if the requested sockets or packet evidence
+are unavailable. Remove the drop-in and restart to disable the feature and
+withdraw the extra permission. No firewall rule is required.

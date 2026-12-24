@@ -8,6 +8,20 @@
 use std::fmt;
 use std::str::FromStr;
 
+/// The standard HTTPS port shared by transport policy and ingress capture.
+pub const HTTPS_PORT: u16 = 443;
+
+/// Destination-specific admission before a datagram session is opened.
+/// Only a permitted flow can supply a connector. A missing capability is a
+/// configuration problem, while a denial is an intentional policy outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum DatagramAdmission<T> {
+    Forward(T),
+    Denied,
+    Unsupported,
+}
+
 /// An inclusive port range. `start == end` means a single port.
 ///
 /// The layout is also the eBPF ABI for `struct port_range`, hence `repr(C)`.

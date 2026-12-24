@@ -9,8 +9,10 @@ failure may belong to the other tool, or the other tool may silently win before 
 packet.
 
 Use a **disposable VM or a host with a snapshot**, never a production machine, for the delivery
-check. The check stops `daer`, changes host sysctls, owns `daer0`/`daer0ns`, installs temporary
-test state, and restores what it can on exit.
+check. Start with forwarding configured and no existing daemon. The checker
+refuses pre-existing ingress state. It sends SIGKILL only to its child and
+compares TCX identities and qdisc state with the pre-run snapshot. It never
+removes another service's links or rewrites host forwarding settings.
 
 ## 1. Required host
 
@@ -21,7 +23,7 @@ test state, and restores what it can on exit.
 | Root or the documented capabilities | `id`; `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_SYS_ADMIN` |
 | cgroup v2 unified hierarchy | `test -f /sys/fs/cgroup/cgroup.controllers`; the six `pname` hooks attach there |
 | A default route on a real WAN interface | `ip route show default` |
-| `ip`, `nft`, `bpftool`, `curl`, `tcpdump`, `nsenter`, `sysctl`, `python3` | `command -v ...` |
+| `ip`, `nft`, `bpftool`, `curl`, `tc`, `timeout`, `python3` (3.10+) | `command -v ...` |
 | A built release binary and object | `target/release/daer`, `target/ebpf/datapath.bpf.o` |
 | A site config outside git | `target/daer-us101-e2e.toml` or another ignored path |
 
@@ -268,6 +270,13 @@ delivery check fail for reasons unrelated to the datapath. Keep the production f
 and the test fixture rules separate.
 
 ## 6. Run the test
+
+For routine verification use the [self-contained lab](testing.md#automated-service-acceptance).
+For site qualification place the node configuration in an operator-owned file
+with mode `0600` on the disposable runner. It can be provisioned once by a secret
+manager. Use the election name `proxy` and set `DAER_E2E_NODE` to require a
+particular member. The runner needs direct HTTPS access before and after the
+test. Use a dedicated runner because startup replaces the daemon event file.
 
 ```bash
 # Non-root checks: kernel, tools, artifacts, config, object.

@@ -14,7 +14,7 @@
 //!    `daer-cli` fails, as does any crate whose name starts with `prost`/`protobuf`.
 //! 2. **The source.** A removed verb that comes back as a *visible* clap subcommand is not a
 //!    build-tool regression, but it is the same surface regression, and the enum is the thing
-//!    a reviewer reads. The test asserts the four verbs exist and that the removed ones stay
+//!    a reviewer reads. The test asserts the public verbs exist and that the removed ones stay
 //!    `hide`n.
 
 use std::collections::BTreeSet;
@@ -233,7 +233,13 @@ fn the_surface_is_clean_verbs() {
 /// `unknown subcommand`.
 #[test]
 fn a_removed_verb_explains_itself() {
-    for verb in ["config", "explain", "node", "dns", "rule"] {
+    for (verb, expected) in [
+        ("config", "daer check"),
+        ("explain", "daer route"),
+        ("node", "[[subscription]]"),
+        ("dns", "daer run"),
+        ("rule", "daer-drb"),
+    ] {
         let output = Command::new(crate::common::daer())
             .args([verb, "whatever"])
             .output()
@@ -248,7 +254,9 @@ fn a_removed_verb_explains_itself() {
             "`daer {verb}` must say it was removed/replaced, not print `unknown subcommand`: {stderr}"
         );
         assert!(
-            !stderr.contains("unrecognized subcommand"),
+            stderr.contains(expected)
+                && stderr.contains(verb)
+                && !stderr.contains("unrecognized subcommand"),
             "`daer {verb}` fell back to clap's generic error: {stderr}"
         );
     }

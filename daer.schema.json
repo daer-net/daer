@@ -515,7 +515,7 @@
           "const": "bbr"
         },
         {
-          "description": "The reference's throughput-pinning controller; needs `up-mbps`/`down-mbps`.",
+          "description": "The reference's throughput-pinning controller uses `up-mbps`.",
           "type": "string",
           "const": "brutal"
         }
@@ -585,7 +585,7 @@
       "type": "object",
       "properties": {
         "congestion": {
-          "description": "Congestion controller. `brutal` needs `[node.bandwidth]`.",
+          "description": "Congestion controller. `brutal` requires a positive `[node.bandwidth].up-mbps`.",
           "$ref": "#/$defs/Hysteria2Congestion",
           "default": "bbr"
         },

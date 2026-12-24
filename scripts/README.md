@@ -1,16 +1,17 @@
 # Scripts
 
-Only the entry points that are not tests live here. Unit, integration and end-to-end tests
-are Rust targets under `tests/` and are selected with `cargo nextest`; privileged CI jobs run
-the `e2e` binary directly with the filters and environment the job needs. There is no
-project-specific test runner script.
+These scripts install daer, verify delivery and observe a running service.
+The [test harness](../docs/dev/testing.md) lives under `tests/`. Its isolated
+fixtures reuse the same delivery and load checks as site acceptance.
 
 ## Layout
 
 | Path | Runs as | Entry point | Answers |
 | :--- | :--- | :--- | :--- |
-| `install.sh` | user; `sudo` for backup/copy/rollback | `scripts/install.sh` | Builds from source or downloads prebuilt binaries with `--release`, backs up any existing install under `/var/lib/daer/backups`, installs under `/usr`, and reloads the systemd unit. Supports `--rollback [BACKUP]` and `--list-backups`. |
+| `install.sh` | user; `sudo` for backup/copy/rollback | `scripts/install.sh` | Builds from source or downloads prebuilt binaries with `--release` or checks a local package with `--archive FILE SHA256`, backs up any existing install under `/var/lib/daer/backups`, installs under `/usr`, and reloads the systemd unit. Supports `--rollback [BACKUP]` and `--list-backups`. |
 | `delivery-check.sh` | root (`sudo`); `--preflight` as user | direct | Manual release gate: real daemon, real TCX, a real node, and the `SIGKILL` lifetime proof. Needs a site config and a disposable host. |
+| `delivery.py` | root in the delivery fixture | via `delivery-check.sh` | Correlates the request endpoints, routing decision, node selection and clean completion. Checks network cleanup and direct traffic after termination. |
+| `soak.py` | daemon owner with access to the process and status socket | `python3 scripts/soak.py` | Samples externally supplied traffic and verifies resource budgets and drain. See [service acceptance](../docs/dev/testing.md#automated-service-acceptance). |
 | `rules/dat_to_rules.py` | user | `python3 scripts/rules/dat_to_rules.py` | Converts a legacy `geoip.dat` / `geosite.dat` into Canonical Rule Source (`.rules`). It is a producer tool, not a test runner. |
 
 ## Install
@@ -31,14 +32,16 @@ name listed by `scripts/install.sh --list-backups`).
 ## Delivery check
 
 ```sh
-sudo scripts/delivery-check.sh --config <site.toml>
+scripts/delivery-check.sh --config target/site.toml --preflight
+sudo DAER_E2E_NODE=expected-node scripts/delivery-check.sh --config target/site.toml
 ```
 
-This one cannot move into `cargo nextest`: it needs a real node, root, a disposable host and
-it changes host network state (then restores it). It is the release gate for "a real
-redirected flow reaches the daemon and returns 200" and for "`SIGKILL` leaves no TCX link,
-veth, namespace or daer-owned sysctl behind". The site config is not kept in the repository;
-keep it under the ignored `target/` directory or outside the tree.
+Replace `expected-node` with the intended node name. Preflight checks the local
+build, tools and configuration. Run the second command on a disposable host.
+It starts the daemon, checks HTTPS delivery to `example.com` through that node
+and terminates the daemon with `SIGKILL`. It then checks the original network
+state and makes a direct request. Keep site credentials in a private file
+under the ignored `target/` directory or outside the tree.
 
 ## Legacy `.dat` converter
 

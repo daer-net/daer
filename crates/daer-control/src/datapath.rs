@@ -849,6 +849,30 @@ impl Attached {
         self.ebpf.with_ebpf(f)
     }
 
+    /// Binds the private packet evidence to host-side error delivery before serving.
+    ///
+    /// # Errors
+    /// An explicit request requires the map, UDP sockets, SO_RCVMARK and CAP_NET_RAW.
+    pub fn enable_udp_feedback(
+        &self,
+        daemon: &crate::daemon::Daemon,
+        mark: u32,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        use daer_relay::inbound::udp::feedback::Responder;
+        let quotes = self
+            .with_ebpf(daer_ebpf::handoff::UdpQuotes::take)
+            .map_err(anyhow::Error::msg)??;
+        let responder = Responder::new(mark, move |token| quotes.lookup(token))
+            .context("cannot create UDP rejection sockets (requires CAP_NET_RAW)")?;
+        daemon
+            .datagrams
+            .as_ref()
+            .context("missing UDP listener")?
+            .enable_feedback(responder)
+            .context("cannot enable SO_RCVMARK for UDP rejection")
+    }
+
     /// Takes the telemetry maps out of the object.
     ///
     /// The caller owns the reader for the rest of the run. Taking the maps is deliberate:

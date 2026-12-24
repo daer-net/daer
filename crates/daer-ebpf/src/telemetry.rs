@@ -56,6 +56,25 @@ impl BpfCounters {
             .unwrap_or_else(|| panic!("bpf_stats key {key} is out of range"))
     }
 
+    /// Pressure and failed handoffs used by the sustained traffic gate.
+    /// Keep ABI numbers out of operator scripts.
+    #[must_use]
+    pub fn capacity_failures(&self) -> u64 {
+        self.nonzero()
+            .filter(|(key, _)| {
+                matches!(
+                    *key,
+                    bpf_stats::UDP_CONN_OVERFLOW
+                        | bpf_stats::TCP_CONN_OVERFLOW
+                        | bpf_stats::REDIRECT_OVERFLOW
+                        | bpf_stats::REDIRECT_UPDATE_FAILED
+                        | bpf_stats::LISTENER_ASSIGN_FAILED
+                        | bpf_stats::HANDOFF_UPDATE_FAILED
+                )
+            })
+            .fold(0, |sum, (_, value)| sum.saturating_add(value))
+    }
+
     /// The delta from an earlier snapshot, saturating at zero for a reset map.
     #[must_use]
     pub fn delta(&self, earlier: &Self) -> Self {
@@ -230,6 +249,18 @@ pub fn event_address(words: [u32; 4]) -> std::net::IpAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_ingress_is_not_capacity_failure() {
+        let mut counters = BpfCounters {
+            values: vec![0; bpf_stats::MAX as usize],
+        };
+        counters.values[bpf_stats::PEER_INGRESS as usize] = 500;
+        assert_eq!(counters.capacity_failures(), 0);
+        counters.values[bpf_stats::TCP_CONN_OVERFLOW as usize] = 1;
+        counters.values[bpf_stats::HANDOFF_UPDATE_FAILED as usize] = 2;
+        assert_eq!(counters.capacity_failures(), 3);
+    }
 
     #[test]
     fn every_declared_counter_has_a_distinct_key() {

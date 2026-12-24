@@ -41,7 +41,7 @@
 
 use std::time::Duration;
 
-use netune::{Method, Transport, WsHandshake, WsStream};
+use netune::{Method, Transport, WsLimits, WsStream};
 use netune_http1::{Http1Reader, Limits, RequestHead, write_request_head};
 use netune_trace::TraceCollector;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -132,8 +132,8 @@ impl TransportLayer {
         match self {
             Self::Tcp => Ok(stream),
             Self::Ws(params) => {
-                let host = self.host_for(node_host, sni).to_owned();
-                let upgraded = upgrade(stream, params, &host, recorder, deadline).await?;
+                let host = self.host_for(node_host, sni);
+                let upgraded = upgrade(stream, params, host, recorder, deadline).await?;
                 Ok(Box::new(upgraded))
             }
         }
@@ -244,7 +244,7 @@ where
         stream,
         residual,
         Some(recorder.clone()),
-        WsHandshake::default().limits,
+        WsLimits::default(),
     )))
 }
 

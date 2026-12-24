@@ -21,8 +21,8 @@ Before starting, ensure your system has:
 Clone the repository and compile both the userspace daemon and the eBPF kernel datapath:
 
 ```bash
-# 1. Compile the Rust workspace
-cargo build --release
+# 1. Compile the daemon and rule producer
+cargo build --release --locked --bins
 
 # 2. Compile the eBPF datapath object (produces target/ebpf/datapath.bpf.o)
 cargo xtask ebpf

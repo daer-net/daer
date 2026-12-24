@@ -259,7 +259,7 @@ name = "DryRunListen"
 code = "dryrun.listen"
 level = "info"
 message = "would listen for redirected flows"
-fields = ["so_mark", "control_plane_pid"]
+fields = ["udp_reject", "so_mark", "control_plane_pid"]
 
 [[events]]
 name = "DryRunInterfaces"
@@ -698,6 +698,20 @@ code = "flow.datagram_ingress_failed"
 level = "trace"
 message = "ingress datagram failed; continuing"
 fields = ["error"]
+
+[[events]]
+name = "DatagramPolicyDrop"
+code = "flow.datagram_policy_drop"
+level = "debug"
+message = "datagram dropped by policy"
+fields = ["flow_id", "generation", "source", "destination", "reason"]
+
+[[events]]
+name = "DatagramFeedbackFailed"
+code = "flow.datagram_feedback_failed"
+level = "debug"
+message = "cannot submit datagram rejection"
+fields = ["flow_id", "error"]
 
 [[events]]
 name = "DatagramRejected"
@@ -1236,3 +1250,63 @@ fields = ["election", "node", "consecutive_failures", "cooldown_ms", "error_code
 counter = "election.node_cooldown"
 rate = "election.node_cooldown"
 remediation = "The node failed consecutive live flow dials and is temporarily deprioritized; verify connectivity to the node or wait for active probes to recover it."
+
+[[events]]
+name = "FlowCapacityReached"
+code = "flow.capacity_reached"
+level = "warn"
+message = "TCP admission limit reached"
+fields = ["flow_id", "limit"]
+counter = "flow.capacity_reached"
+rate = "flow.capacity_reached"
+remediation = "Check live TCP flows and peak concurrency before changing capacity."
+
+[[events]]
+name = "DatagramWorkersFull"
+code = "flow.datagram_workers_full"
+level = "warn"
+message = "datagram worker limit reached"
+fields = ["flow_id", "limit"]
+counter = "flow.datagram_workers_full"
+rate = "flow.datagram_workers_full"
+remediation = "Check pending UDP sends and local replies separately from the session table."
+
+[[events]]
+name = "DnsWorkersFull"
+code = "dns.workers_full"
+level = "warn"
+message = "DNS listener paused at capacity"
+fields = ["transport", "limit"]
+counter = "dns.workers_full"
+rate = "dns.workers_full"
+remediation = "Check DNS worker occupancy, upstream latency and idle TCP clients. This counts pauses, not dropped queries."
+
+[[events]]
+name = "LocalRpcTimeout"
+code = "daemon.local_rpc_timeout"
+level = "warn"
+message = "local request timed out"
+fields = ["endpoint"]
+counter = "daemon.local_rpc_timeout"
+rate = "daemon.local_rpc_timeout"
+remediation = "Check for local clients that do not send a complete request or consume a response."
+
+[[events]]
+name = "LocalRpcFailed"
+code = "daemon.local_rpc_failed"
+level = "warn"
+message = "local socket service failed"
+fields = ["endpoint", "error"]
+counter = "daemon.local_rpc_failed"
+rate = "daemon.local_rpc_failed"
+remediation = "Check local socket permissions, descriptor use and request task failures."
+
+[[events]]
+name = "HysteriaReplyQueueFull"
+code = "flow.hysteria_reply_queue_full"
+level = "warn"
+message = "Hysteria 2 UDP reply queue full"
+fields = ["session_id", "limit"]
+counter = "flow.hysteria_reply_queue_full"
+rate = "flow.hysteria_reply_queue_full"
+remediation = "Check whether the local client is draining UDP replies and inspect the relay load."

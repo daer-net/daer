@@ -543,6 +543,21 @@ fn intrinsic_tls_and_hysteria_layers_are_nested() {
     assert_eq!(hysteria.quic.congestion, Hysteria2Congestion::Brutal);
     assert_eq!(hysteria.quic.max_idle_timeout, TimeSpan::from_secs(30));
     assert!(hysteria.port_hopping.is_enabled());
+    parsed.node[0]
+        .endpoint
+        .validate()
+        .expect("positive upload rate");
+    let mut down_only = hysteria.clone();
+    down_only.bandwidth.up_mbps = 0;
+    let error = NodeEndpoint::Hysteria2(down_only)
+        .validate()
+        .expect_err("download cannot set the send window");
+    assert!(error.contains("up-mbps"));
+    assert!(
+        Hysteria2Congestion::Brutal
+            .brutal_bits_per_second(u64::MAX)
+            .is_err()
+    );
 }
 
 #[test]

@@ -11,7 +11,7 @@ struct daer_param {
 	__u32 device_ifindex;
 	__u32 netns_id;
 	__u8 peer_mac[6];
-	__u8 padding_after_mac[2];
+	__u16 feedback_port;
 	__u8 use_redirect_peer;
 	__u8 has_bpf_get_current_task;
 	__u16 datapath_generation;

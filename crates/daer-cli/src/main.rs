@@ -34,6 +34,7 @@
 mod control;
 mod dns;
 mod incident;
+mod local_rpc;
 mod preflight;
 mod private_fs;
 mod probe;
@@ -49,7 +50,7 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use daer_config::{Config, DEFAULT_CONFIG_DIR, DEFAULT_CONFIG_NAMES};
-use daer_routing::outbound_name;
+use daer_control::decide::{FlowProtocol, RouteOutcome};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -85,6 +86,10 @@ enum Command {
         /// `CAP_NET_ADMIN` to bind `IP_TRANSPARENT`.
         #[arg(long)]
         no_datapath: bool,
+        /// Request ICMP port-unreachable feedback for protocol-denied UDP/443.
+        /// Requires CAP_NET_RAW and the matching datapath object.
+        #[arg(long, conflicts_with = "no_datapath")]
+        udp_reject: bool,
         /// Report what would happen, and change nothing.
         ///
         /// Resolves the configuration, builds the generation, validates the object against
@@ -153,7 +158,7 @@ enum Command {
     },
     /// Route a flow, IP, or domain through the routing engine without running the daemon.
     ///
-    /// Evaluates the identical decision the data path makes, from the same compiled generation.
+    /// Uses the configured rules and node policy without live kernel facts or payload inspection.
     Route {
         /// Target to route: domain, IP, or IP:port (e.g. `bilibili.com`, `1.1.1.1`), or source address when 2 arguments are provided.
         target: String,
@@ -168,6 +173,9 @@ enum Command {
         /// The sniffed domain, as a `domain(...)` rule would see it (auto-inferred if target is a domain).
         #[arg(long, value_name = "NAME")]
         domain: Option<String>,
+        /// Evaluate UDP rules and destination admission. Defaults to TCP.
+        #[arg(long)]
+        udp: bool,
         /// Show every rule and every predicate, not just the winner.
         #[arg(long)]
         why: bool,
@@ -243,34 +251,19 @@ enum Command {
     Version,
     /// Removed; replaced by `daer route`.
     #[command(hide = true)]
-    Explain {
-        #[command(subcommand)]
-        command: Removed,
-    },
+    Explain(Removed),
     /// Removed in ADR-0015; the error names the replacement.
     #[command(hide = true)]
-    Config {
-        #[command(subcommand)]
-        command: Removed,
-    },
+    Config(Removed),
     /// Removed in ADR-0015; the error names the replacement.
     #[command(hide = true)]
-    Node {
-        #[command(subcommand)]
-        command: Removed,
-    },
+    Node(Removed),
     /// Removed in ADR-0015; the error names the replacement.
     #[command(hide = true)]
-    Dns {
-        #[command(subcommand)]
-        command: Removed,
-    },
+    Dns(Removed),
     /// Removed in ADR-0015; the error names the replacement.
     #[command(hide = true)]
-    Rule {
-        #[command(subcommand)]
-        command: Removed,
-    },
+    Rule(Removed),
 }
 
 #[derive(Debug, Subcommand)]
@@ -357,23 +350,14 @@ enum ProbeCommand {
     Direct(Vec<String>),
 }
 
-/// A subcommand placeholder that exists only to carry the migration message.
-///
-/// Accepting the flag and refusing with a reason is the difference between a script that tells
-/// its operator what to change and one that prints `unknown subcommand` and stops. The verb is
-/// `hide`n, so `--help` still shows four.
-#[derive(Debug, Subcommand)]
-enum Removed {
-    /// The consumed arguments are irrelevant: the verb itself is the error.
-    #[command(external_subcommand)]
-    Any(#[allow(dead_code)] Vec<String>),
+/// Consume legacy arguments so the error can point to the replacement (ADR-0015).
+#[derive(Debug, clap::Args)]
+struct Removed {
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    _args: Vec<std::ffi::OsString>,
 }
 
-/// Runs `future` on a runtime built for the duration of the call.
-///
-/// Only the subcommands that do I/O (`check`, `explain`) pay for a runtime. The purely
-/// computational ones (`schema`, `version`) stay synchronous, which keeps them fast enough to
-/// run in a loop and impossible to leave a thread behind.
+/// Build a short-lived runtime for asynchronous diagnostic commands.
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -454,12 +438,15 @@ fn init_bootstrap_logging(json_stream: bool) {
         return;
     }
     let _ = crate::private_fs::ensure_dir(Path::new("/run/daer"));
-    match crate::private_fs::open_private(Path::new(crate::incident::EVENT_LOG_PATH), true) {
+    match crate::private_fs::EventLog::create(
+        Path::new(crate::incident::EVENT_LOG_PATH),
+        16 * 1024 * 1024,
+    ) {
         Ok(writer) => {
             let json = tracing_subscriber::fmt::layer()
                 .json()
                 .with_target(true)
-                .with_writer(writer);
+                .with_writer(std::sync::Mutex::new(writer));
             if subscriber.with(json).try_init().is_ok() {
                 let _ = LOG_FILTER.set(handle);
             }
@@ -502,6 +489,7 @@ fn main() -> ExitCode {
             config,
             object,
             no_datapath,
+            udp_reject,
             dry_run,
             shutdown_timeout,
         } => resolve_config(config).and_then(|path| {
@@ -523,6 +511,7 @@ fn main() -> ExitCode {
                     config: path,
                     object,
                     no_datapath,
+                    udp_reject,
                     dry_run,
                     shutdown_timeout: std::time::Duration::from_secs(shutdown_timeout),
                 })
@@ -545,21 +534,17 @@ fn main() -> ExitCode {
             source,
             config,
             domain,
+            udp,
             why,
             json,
         } => resolve_config(config).and_then(|path| {
             let flow = parse_route_target(&target, destination.as_deref(), source, domain)?;
-            block_on(async move {
-                explain_route(
-                    &path,
-                    flow.source,
-                    flow.destination,
-                    why,
-                    json,
-                    flow.domain.as_deref(),
-                )
-                .await
-            })
+            let transport = if udp {
+                FlowProtocol::Udp
+            } else {
+                FlowProtocol::Tcp
+            };
+            block_on(explain_route(&path, flow, transport, why, json))
         }),
         Command::Probe { command } => match command {
             ProbeCommand::Node {
@@ -747,26 +732,26 @@ fn main() -> ExitCode {
             );
             Ok(())
         }
-        Command::Explain { .. } => Err(removed_verb(
+        Command::Explain(_) => Err(removed_verb(
             "explain",
             "`daer route <TARGET>` resolves routing decisions (e.g. `daer route bilibili.com` or `daer route 1.1.1.1`)",
         )),
-        Command::Config { .. } => Err(removed_verb(
+        Command::Config(_) => Err(removed_verb(
             "config",
             "`daer check` answers \"will this run\"; the sample and the schema are `daer schema` \
              and the repository's daer.example.toml",
         )),
-        Command::Node { .. } => Err(removed_verb(
+        Command::Node(_) => Err(removed_verb(
             "node",
             "declare a `[[subscription]]` (daer parses links at runtime) or use an external \
              subscription converter",
         )),
-        Command::Dns { .. } => Err(removed_verb(
+        Command::Dns(_) => Err(removed_verb(
             "dns",
             "`daer run` serves DNS when `dns.bind` is set, and `daer check` reports every \
              unusable upstream",
         )),
-        Command::Rule { .. } => Err(removed_verb(
+        Command::Rule(_) => Err(removed_verb(
             "rule",
             "the DRB producer is `daer-drb`: `daer-drb compile`, `daer-drb decompile`, `daer-drb inspect`, `daer-drb test`",
         )),
@@ -1052,20 +1037,15 @@ fn parse_route_target(
     })
 }
 
-/// Prints the routing decision for one flow and whether it is actionable.
-///
-/// Exit status is part of the contract: `0` when the flow has a usable outbound,
-/// `1` when it would be dropped (`block`, a missing group, or an empty group). A
-/// diagnostic that always exits 0 cannot be used in a check.
+/// Print the decision even when the selected path cannot carry the flow.
 async fn explain_route(
     path: &Path,
-    source: SocketAddr,
-    destination: SocketAddr,
+    flow: RouteFlow,
+    transport: FlowProtocol,
     why: bool,
     json: bool,
-    domain: Option<&str>,
 ) -> anyhow::Result<()> {
-    let explanation = explain(path, &source.to_string(), &destination.to_string(), domain).await?;
+    let explanation = explain(path, flow, transport).await?;
     if json {
         println!(
             "{}",
@@ -1091,28 +1071,23 @@ async fn explain_route(
             }
         }
     }
-    if &*explanation.outbound.name == outbound_name::BLOCK {
-        if !json {
-            println!("  verdict    : dropped by a rule");
-        }
-        anyhow::bail!("the flow would be blocked");
-    }
-    // An empty group is a decision that cannot be carried out: the flow has a
-    // destination, and there is no node to send it to. Reporting that as success
-    // would make the exit status useless as a check — the whole reason it exists.
-    if !explanation.outbound_is_actionable() {
-        if !json {
-            println!(
-                "  verdict    : undeliverable, election {:?} has no electable node",
-                explanation.outbound.name
-            );
-        }
-        anyhow::bail!(
-            "the flow would be dropped: election {:?} has no electable node",
+    let reason = match explanation.outcome {
+        RouteOutcome::Forward => return Ok(()),
+        RouteOutcome::RuleBlocked => "the flow would be blocked by a rule".to_owned(),
+        RouteOutcome::NoNode => format!(
+            "election {:?} has no electable node",
             explanation.outbound.name
-        );
+        ),
+        RouteOutcome::ProtocolDenied => format!(
+            "outbound protocol policy denies UDP/{}",
+            explanation.destination.port()
+        ),
+        RouteOutcome::UdpUnsupported => "the selected node cannot carry UDP".to_owned(),
+    };
+    if !json {
+        println!("  verdict    : {reason}");
     }
-    Ok(())
+    anyhow::bail!("{reason}")
 }
 
 /// The versioned JSON decision shared by `daer route --json`.
@@ -1161,6 +1136,8 @@ fn route_json(explanation: &daer_control::Explanation) -> serde_json::Value {
     serde_json::json!({
         "schema": 1,
         "kind": "route",
+        "transport": explanation.transport,
+        "outcome": explanation.outcome,
         "source": explanation.source.to_string(),
         "destination": explanation.destination.to_string(),
         "generation": explanation.generation.to_string(),
@@ -1275,12 +1252,9 @@ fn render_checked_nodes(
 /// would use.
 async fn explain(
     path: &Path,
-    source: &str,
-    destination: &str,
-    domain: Option<&str>,
+    flow: RouteFlow,
+    transport: FlowProtocol,
 ) -> anyhow::Result<daer_control::Explanation> {
-    let source: SocketAddr = source.parse().context("invalid source address")?;
-    let destination: SocketAddr = destination.parse().context("invalid destination address")?;
     let resolved = daer_control::load_resolved(path).await?;
     for warning in &resolved.warnings {
         eprintln!("warning: {warning}");
@@ -1289,10 +1263,12 @@ async fn explain(
         .with_rule_providers(Some(resolved.rule_providers.pool.clone()));
     let generations = daer_control::Generations::new(&resolved.config, &options)
         .with_context(|| path.display().to_string())?;
-    Ok(generations
-        .current()
-        .router()
-        .explain_with_domain(source, destination, domain))
+    Ok(generations.current().router().explain_flow(
+        flow.source,
+        flow.destination,
+        flow.domain.as_deref(),
+        transport,
+    ))
 }
 
 #[derive(Debug)]

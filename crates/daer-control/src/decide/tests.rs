@@ -862,3 +862,101 @@ default = "proxy"
         Some("n1".to_owned())
     );
 }
+
+#[tokio::test]
+async fn datagram_admission_follows_the_selected_node_without_changing_the_route() {
+    let router = router(
+        r#"
+[[node]]
+name = "vision"
+type = "vless"
+server = "127.0.0.1"
+port = 8443
+uuid = "df4af3d0-030e-4062-baa6-eb9dd45298ef"
+flow = "xtls-rprx-vision"
+[node.security]
+type = "tls"
+sni = "example.com"
+
+[[node]]
+name = "udp"
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+
+[[node]]
+name = "tcp-only"
+type = "http"
+server = "127.0.0.1"
+port = 8080
+
+[[group]]
+name = "pool"
+
+[[election]]
+name = "proxy"
+group = "pool"
+type = "manual"
+default = "vision"
+
+[routing]
+default = "proxy"
+[[routing.rule]]
+name = "blocked"
+match = "dport(8081)"
+action = "block"
+[[routing.rule]]
+name = "local"
+match = "dport(8082)"
+action = "direct"
+"#,
+    );
+    let facts = |port| {
+        let (source, destination) = flow(port);
+        FlowFacts {
+            flow_id: daer_observe::FlowId::new(1),
+            source,
+            destination,
+        }
+    };
+    let decide = |port| router.open_datagram_with_payload(facts(port), b"opaque");
+    let inspect = |port| {
+        let flow = facts(port);
+        router
+            .explain_flow(flow.source, flow.destination, None, FlowProtocol::Udp)
+            .outcome
+    };
+    assert_eq!(inspect(443), RouteOutcome::ProtocolDenied);
+    assert_eq!(inspect(8443), RouteOutcome::Forward);
+    assert!(matches!(decide(443).await, Ok(DatagramAction::Reject)));
+    assert!(matches!(decide(8443).await, Ok(DatagramAction::Session(_))));
+    assert_eq!(router.node_identity("proxy").unwrap().node, "vision");
+
+    // Falsifier for a global UDP/443 block or a denial that silently re-elects.
+    let verdict = router.verdict_for_datagram(facts(443), None);
+    let epoch = router.refusal_epoch();
+    router
+        .elect("proxy", "missing")
+        .expect_err("invalid override");
+    assert_eq!(epoch, router.refusal_epoch());
+    router.elect("proxy", "udp").unwrap();
+    assert_ne!(epoch, router.refusal_epoch());
+    assert_eq!(router.verdict_for_datagram(facts(443), None), verdict);
+    assert_eq!(inspect(443), RouteOutcome::Forward);
+    assert!(matches!(decide(443).await, Ok(DatagramAction::Session(_))));
+
+    // A missing capability stays an error. Rule blocks and direct bypass the node.
+    router.elect("proxy", "tcp-only").unwrap();
+    assert_eq!(inspect(443), RouteOutcome::UdpUnsupported);
+    assert_eq!(inspect(8081), RouteOutcome::RuleBlocked);
+    assert_eq!(inspect(8082), RouteOutcome::Forward);
+    let Err(DatagramFailure::Persistent(failure)) = decide(443).await else {
+        panic!("a TCP-only node cannot satisfy UDP");
+    };
+    assert_eq!(
+        failure.code,
+        daer_observe::diagnostic::codes::RELAY_DIAL_NO_DATAGRAM
+    );
+    assert!(matches!(decide(8081).await, Ok(DatagramAction::Drop)));
+    assert!(matches!(decide(8082).await, Ok(DatagramAction::Session(_))));
+}

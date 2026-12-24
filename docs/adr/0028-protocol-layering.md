@@ -98,8 +98,8 @@ combination is rejected at load, because the reference implementation rejects it
 
 **4. A layer that is not implemented is rejected by name at load time.**
 
-`type=grpc`, `type=httpupgrade`, `type=xhttp`, `type=kcp`, `type=quic`, `security=xtls`
-and `flow=xtls-rprx-vision-udp443` are parse errors that name the missing layer. They are
+`type=grpc`, `type=httpupgrade`, `type=xhttp`, `type=kcp`, `type=quic` and `security=xtls`
+are parse errors that name the missing layer. They are
 not silently downgraded to `tcp`/`none`: a node that connects and then sends nonsense costs
 more to diagnose than one that refuses to load, and the refusal lists the alternative.
 
@@ -153,7 +153,7 @@ fields by construction, and `security.type = "tls"` cannot carry a `public-key` 
 - **Chained outbounds** (`a -> b`). Expanded by [ADR-0044](0044-outbound-detour-chain.md):
   a `[[node]] detour` is a validated outbound chain; URI chain strings remain rejected.
 - **Mux / XUDP as a general capability.** VLESS over Vision carries UDP as XUDP because
-  the reference does; that is recorded in ADR-0029 and does not create a
-  general-purpose mux layer.
+  the reference does. [ADR-0059](0059-datagram-admission.md) specifies the client
+  policy for `xtls-rprx-vision-udp443` and the dedicated XUDP stream.
 - **`type=grpc` and `type=httpupgrade`.** Both are real, both are unimplemented, and both
   are now named errors instead of silent `tcp`.

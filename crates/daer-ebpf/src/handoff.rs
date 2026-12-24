@@ -209,3 +209,66 @@ mod tests {
         assert_eq!(RoutingHandoff::from_bytes(&[0u8; 47]), None);
     }
 }
+
+/// Header evidence for a redirected UDP packet, keyed by its private skb mark.
+#[derive(Debug)]
+pub struct UdpQuotes(BpfHashMap<MapData, u32, [u8; crate::generated::layout::udp_quote::SIZE]>);
+
+impl UdpQuotes {
+    /// Takes exclusive ownership of the run-local quote map.
+    ///
+    /// # Errors
+    /// Missing or incompatible objects cannot support feedback.
+    pub fn take(ebpf: &mut Ebpf) -> std::io::Result<Self> {
+        let map = ebpf
+            .take_map(map::UDP_QUOTES)
+            .ok_or_else(|| std::io::Error::other("missing udp_quotes map"))?;
+        BpfHashMap::try_from(map)
+            .map(Self)
+            .map_err(std::io::Error::other)
+    }
+
+    /// An evicted quote is a normal loss of evidence.
+    ///
+    /// # Errors
+    /// Returns kernel lookup errors other than a missing key.
+    pub fn lookup(&self, token: u32) -> std::io::Result<Option<[u8; 48]>> {
+        match self.0.get(&token, 0) {
+            Ok(entry) => {
+                let mut now = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                // SAFETY: clock_gettime writes one timespec to this live local.
+                if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let ns = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+                Ok(fresh_quote(&entry, ns))
+            }
+            Err(aya::maps::MapError::KeyNotFound) => Ok(None),
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
+}
+
+fn fresh_quote(
+    entry: &[u8; crate::generated::layout::udp_quote::SIZE],
+    now: u64,
+) -> Option<[u8; 48]> {
+    let (headers, stamp) = entry.split_at(48);
+    let received = u64::from_ne_bytes(stamp.try_into().ok()?);
+    if now.checked_sub(received)? >= 1_000_000_000 {
+        return None;
+    }
+    headers.try_into().ok()
+}
+
+#[test]
+fn a_quote_cannot_outlive_its_packet_window() {
+    let mut entry = [7; 56];
+    entry[48..].copy_from_slice(&10u64.to_ne_bytes());
+    assert_eq!(fresh_quote(&entry, 10), Some([7; 48]));
+    assert_eq!(fresh_quote(&entry, 9), None);
+    assert_eq!(fresh_quote(&entry, 1_000_000_010), None);
+}

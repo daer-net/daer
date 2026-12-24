@@ -5,6 +5,27 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- Hysteria 2 releases the HTTP/3 authentication reader before receiving raw QUIC
+  datagrams. One reader routes replies by session ID and uses the negotiated
+  datagram size for fragmentation. Brutal requires a positive upload rate.
+- The delegated admin group can traverse the runtime directory after every
+  snapshot refresh. Admin requests can span multiple reads.
+- A root `cargo build --bins` builds both shipped executables. ABI, event and
+  schema generation replace changed files atomically.
+
+### Added
+
+- [Bounded UDP admission](docs/adr/0059-datagram-admission.md) and
+  [optional UDP rejection feedback](docs/adr/0060-udp-rejection-feedback.md).
+  The packaged service keeps rejection feedback disabled.
+- [Service readiness and capacity reporting](docs/adr/0061-service-readiness-and-capacity.md),
+  including DNS saturation and recovery checks, worker occupancy and process metrics.
+- Release checks for reference protocol servers, isolated delivery, upgrade and rollback.
+
 ## [0.1.9] - 2026-12-08
 
 ### Added

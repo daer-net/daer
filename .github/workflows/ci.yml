@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 # A new push to the same branch makes the previous run irrelevant; cancelling it frees the
 # runners the privileged jobs need.
@@ -25,6 +26,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Acceptance checker controls
+        run: PYTHONPATH=scripts python3 tests/fixtures/acceptance_test.py
       - name: Format
         run: cargo fmt --all -- --check
       # The ABI drift gate (ADR-0021, [INV-ABI-01]). It has to be here and not only in a
@@ -182,10 +185,15 @@ jobs:
             return 1
           }
           retry sudo apt-get update
-          retry sudo apt-get install -y --no-install-recommends nftables curl unzip clang
+          retry sudo apt-get install -y --no-install-recommends nftables curl unzip clang openssl iproute2
           retry curl -fsSL --retry 3 --retry-delay 5 -o /tmp/xray.zip \
             https://github.com/XTLS/Xray-core/releases/download/v26.10.21/Xray-linux-64.zip
+          echo '0eec3ed4163c273d8c8bf821f7d219e257921cf584aa3fb970715e458e631978  /tmp/xray.zip' | sha256sum --check
           sudo unzip -o -q /tmp/xray.zip xray -d /usr/local/bin
+          retry curl -fsSL --retry 3 --retry-delay 5 -o /tmp/hysteria \
+            https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64
+          echo '365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115  /tmp/hysteria' | sha256sum --check
+          chmod 700 /tmp/hysteria
           xray version
       - name: Build the datapath objects (the production one and the test one)
         # `datapath.bpf.o` is used by the verifier/attach cases; `datapath_test.bpf.o`, which
@@ -204,6 +212,10 @@ jobs:
           cat /tmp/e2e-path
           test -s /tmp/e2e-path
           test -x "$(cat /tmp/e2e-path)"
+      - name: Isolated REALITY delivery, load, readiness and crash recovery
+        run: |
+          cargo build --locked -p daer-cli --bin daer
+          sudo sh tests/fixtures/delivery.sh --sample
       - name: Kernel datapath (verifier, TCX, cgroup, in-kernel cases)
         # The test functions live in tests/e2e/ebpf_kernel.rs and tests/e2e/ebpf_datapath.rs.
         # They are `#[ignore]` because they need CAP_BPF/CAP_NET_ADMIN; the job runs the same
@@ -221,29 +233,19 @@ jobs:
             echo "::error::a kernel datapath test skipped; the privileged gate must run"
             exit 1
           fi
-      - name: REALITY + Vision interop against the reference node
-        # Captured, then inspected: the test skips itself when it cannot find `xray`, and a skip
-        # that reads as a pass is the failure this job exists to end.
+      - name: Reference server interoperability
+        env:
+          HYSTERIA_BIN: /tmp/hysteria
         run: |
-          set -o pipefail
-          cargo nextest run -p daer-tests -E 'binary(e2e) & test(~reality_interop)' \
-            --locked --no-capture --no-fail-fast 2>&1 | tee /tmp/interop.log
-          if grep -q "skipped: no \`xray\` binary" /tmp/interop.log; then
-            echo "::error::the REALITY interop suite skipped; it is the only end-to-end gate on that path"
-            exit 1
-          fi
-      - name: A TLS stream through the tunnel (the case plaintext tests cannot see)
-        # Vision only takes its raw-copy path for TLS, so a plaintext payload passes even when the
-        # client is broken — which is exactly how the `Direct` defect shipped. This is the gate
-        # that would have caught it.
-        run: |
-          set -o pipefail
-          cargo nextest run -p daer-tests -E 'binary(e2e) & test(~vision_tls_inside)' \
-            --locked --no-capture --no-fail-fast 2>&1 | tee /tmp/tls-inside.log
-          if grep -q "skipped: no \`xray\` binary" /tmp/tls-inside.log; then
-            echo "::error::the inner-TLS suite skipped; it is the only gate on Vision's raw-copy path"
-            exit 1
-          fi
+          set -euo pipefail
+          for suite in reality_interop vision_tls_inside layer_matrix vmess_live hysteria2_live; do
+            cargo nextest run -p daer-tests -E "binary(e2e) & test(~protocols_${suite}::)" \
+              --locked --no-capture --no-fail-fast 2>&1 | tee /tmp/interop.log
+            if grep -q "skipped: " /tmp/interop.log; then
+              echo "::error::reference server suite ${suite} skipped"
+              exit 1
+            fi
+          done
 
   # The user-space ingress path: a real tproxy redirect reaches `daer run` and comes back,
   # the two-namespace UDP topologies run, the private ingress lifecycle is exercised, and a
@@ -302,6 +304,7 @@ jobs:
             control_transparent:: \
             control_transparent_udp4:: \
             control_transparent_udp6:: \
+            control_udp_feedback:: \
             control_netns_lifecycle:: \
             cli_reload:: \
             cli_live:: \

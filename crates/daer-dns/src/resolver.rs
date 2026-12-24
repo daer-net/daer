@@ -154,6 +154,8 @@ impl From<RoutingError> for ResolverError {
 /// to be readable at any moment, including while it is serving.
 #[derive(Debug, Default)]
 pub struct Stats {
+    pub(crate) udp_workers: daer_observe::capacity::Workers<{ crate::server::MAX_WORKERS }>,
+    pub(crate) tcp_workers: daer_observe::capacity::Workers<{ crate::server::MAX_WORKERS }>,
     hits: AtomicU64,
     stale_hits: AtomicU64,
     misses: AtomicU64,
@@ -165,6 +167,18 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Occupied slots on the explicit UDP listener.
+    #[must_use]
+    pub fn udp_workers(&self) -> daer_observe::capacity::Occupancy {
+        self.udp_workers.snapshot()
+    }
+
+    /// Occupied slots on the explicit TCP listener.
+    #[must_use]
+    pub fn tcp_workers(&self) -> daer_observe::capacity::Occupancy {
+        self.tcp_workers.snapshot()
+    }
+
     /// A point-in-time snapshot.
     #[must_use]
     pub fn snapshot(&self) -> StatsSnapshot {

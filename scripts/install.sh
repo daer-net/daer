@@ -28,6 +28,7 @@ usage() {
 Usage:
   scripts/install.sh                     Build, back up existing files, and install to /usr
   scripts/install.sh --release           Install the latest GitHub release
+  scripts/install.sh --archive FILE SHA256  Install a trusted local release archive
   scripts/install.sh --rollback [BACKUP] Restore files from a backup (default: latest)
   scripts/install.sh --list-backups      List available backups under ${backup_root}
   scripts/install.sh -h, --help          Show this help message
@@ -423,6 +424,13 @@ main() {
             rollback "${2:-latest}"
             exit 0
             ;;
+        --archive)
+            if [[ "$#" -ne 3 || ! -f "$2" || ! "$3" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "error: --archive requires a file and its expected SHA-256 digest" >&2
+                exit 2
+            fi
+            release=2
+            ;;
         --release)
             if [[ "$#" -ne 1 ]]; then
                 echo "error: --release takes no arguments" >&2
@@ -448,7 +456,19 @@ main() {
 
     active_stage="$(mktemp -d)"
     if (( release )); then
-        stage_release
+        if (( release == 2 )); then
+            download_dir="$(mktemp -d)"
+            cp -- "$2" "$download_dir/package.tar.gz"
+            (
+                cd "$download_dir"
+                printf '%s  package.tar.gz\n' "$3" | sha256sum --check --strict
+                umask 022
+                tar --no-same-owner --no-same-permissions -xzf package.tar.gz -C "$active_stage"
+            )
+            "$active_stage/usr/bin/daer" version
+        else
+            stage_release
+        fi
         # Host configuration stays outside the rollback snapshot.
         mv "$active_stage/etc/daer/config.toml" "$download_dir/config.toml"
     else

@@ -15,10 +15,33 @@ daer status --groups        # live resource pools
 daer status --elections     # live elections and current results
 ```
 
+For overload investigations, compare two samples from the same run at least five
+seconds apart. Check freshness first. A file may outlive the daemon.
+
+```sh
+daer status --json | jq '{run_id, snapshot_source, snapshot_age_ms, capacity, flows, datagram, event_counters, event_suppressed}'
+```
+
+| Signal | How to interpret it |
+| --- | --- |
+| `capacity.process` | Open FDs and resident memory in KiB. Unavailable measurements are null. |
+| `flows.in_flight`, `capacity.tcp` | Compare current and peak flows to the limit. Rising `denied` identifies admission failures. `flows.exhausted` also includes OS resource exhaustion. |
+| `datagram.active_sessions`, `capacity.udp` | Compare session count to `session_limit` and `peak_sessions`. `session_drops` and `worker_drops` explain `datagram.dropped_full`. |
+| `capacity.udp.workers`, `capacity.dns.tcp`, `capacity.dns.udp` | Inspect `current`, `peak` and `limit`. Each transition to full increments `saturations`. DNS pauses intake, so this count cannot tell you how many queries failed. Explicit DNS listeners provide the DNS gauges. |
+| `capacity.bpf_failures` | Total of connection and redirect overflows, redirect and handoff update failures and listener assignment failures. Null means telemetry is unavailable. Measure map occupancy separately. |
+| `event_counters`, `event_suppressed` | Exact catalog counts include occurrences omitted from logs. Suppression counts log records by rate group. Use flow IDs in the recorder to investigate individual requests. |
+
 The snapshot answers generation, policy hash, datapath attachment, live flows, DNS counters,
 UDP sessions, exact event counters and the userspace mirror of the datapath counters. It is
 read-only: it cannot start, stop or reload anything (ADR-0041). `/run/daer/events.jsonl` is
-the JSONL flight recorder; `daer status --flow <ID>` prints every event for one flow from it.
+the JSONL flight recorder. For a single-flow reproduction, start the test daemon
+with the same filter as the [delivery check](../../scripts/delivery.py),
+`RUST_LOG=info,daer_control::decide=trace,daer_relay=debug`. Reproduce the request
+and pass the recorded `flow_id` to `daer status --flow <ID>`. Match the endpoints,
+decision, selected node and final byte counts. Only events recorded during the
+request and still in the current file can be retrieved. Return to the usual log
+level after the reproduction. Detailed events can include client addresses and
+destination names.
 
 The same versioned contract is available before the daemon runs:
 

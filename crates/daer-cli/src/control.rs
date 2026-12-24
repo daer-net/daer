@@ -85,8 +85,7 @@ pub fn spawn_admin(
     generations: std::sync::Arc<daer_control::Generations>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let path = socket_path();
-    let _ = std::fs::remove_file(&path);
-    let listener = match std::os::unix::net::UnixListener::bind(&path) {
+    let listener = match crate::local_rpc::bind_private(&path) {
         Ok(listener) => listener,
         Err(error) => {
             daer_observe::warn!(
@@ -98,66 +97,53 @@ pub fn spawn_admin(
             return None;
         }
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let gid = admin_gid();
-        let mode = if gid.is_some() { 0o660 } else { 0o600 };
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-        if let Some(gid) = gid
-            && let Err(error) = chown_gid(&path, gid)
-        {
+    if let Some(gid) = admin_gid() {
+        // Only the daemon's own runtime directory may be delegated.
+        let runtime = (path == std::path::Path::new(ADMIN_SOCKET_PATH))
+            .then(|| path.parent().expect("absolute admin path"));
+        if let Err(error) = delegate(&path, runtime, gid) {
             daer_observe::warn!(
                 daer_observe::EventCode::ElectionSocketFailed,
                 path = %path.display(),
                 %error,
-                "could not chown the runtime election socket to its admin group; it remains root-only"
+                "could not delegate runtime election access; the socket remains owner-only"
             );
         }
     }
-    if listener.set_nonblocking(true).is_err() {
-        return None;
-    }
-    Some(tokio::spawn(async move {
-        let Ok(listener) = tokio::net::UnixListener::from_std(listener) else {
-            return;
-        };
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
-            };
-            let generations = std::sync::Arc::clone(&generations);
-            tokio::spawn(async move {
-                serve_one(stream, &generations).await;
-            });
+    crate::local_rpc::spawn(listener, "admin", move |stream| {
+        let generations = std::sync::Arc::clone(&generations);
+        async move { serve_one(stream, &generations).await }
+    })
+}
+
+// The wire format is one JSON object, with no delimiter or client half-close.
+async fn read_request(mut stream: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Request> {
+    use tokio::io::AsyncReadExt as _;
+    let mut buffer = vec![0u8; 8192];
+    let mut used = 0;
+    while used < buffer.len() {
+        let count = stream.read(&mut buffer[used..]).await?;
+        if count == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
-    }))
+        used += count;
+        match serde_json::from_slice(&buffer[..used]) {
+            Err(error) if error.is_eof() => continue,
+            result => return result.map_err(Into::into),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "admin request exceeds 8192 bytes",
+    ))
 }
 
 async fn serve_one(mut stream: tokio::net::UnixStream, generations: &daer_control::Generations) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     let peer = stream.peer_cred().ok();
-    let mut buffer = vec![0u8; 8192];
-    let read = match stream.read(&mut buffer).await {
-        Ok(read) => read,
-        Err(_) => return,
-    };
-    let request: Request = match serde_json::from_slice(&buffer[..read]) {
+    let request = match read_request(&mut stream).await {
         Ok(request) => request,
-        Err(parse_error) => {
-            let response = error(
-                "invalid_request",
-                format!("request is not valid JSON: {parse_error}"),
-            );
-            let _ = stream
-                .write_all(
-                    serde_json::to_string(&response)
-                        .unwrap_or_default()
-                        .as_bytes(),
-                )
-                .await;
-            return;
+        Err(reason) => {
+            return write_response(stream, error("invalid_request", reason.to_string())).await;
         }
     };
     let response = match request.command.as_str() {
@@ -293,16 +279,18 @@ fn admin_gid() -> Option<libc::gid_t> {
     }
 }
 
-fn chown_gid(path: &std::path::Path, gid: libc::gid_t) -> std::io::Result<()> {
-    let path = CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has NUL"))?;
-    // SAFETY: `path` is a valid C string; chown takes no other pointer.
-    let result = unsafe { libc::chown(path.as_ptr(), 0, gid) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+fn delegate(
+    path: &std::path::Path,
+    runtime: Option<&std::path::Path>,
+    gid: libc::gid_t,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{PermissionsExt as _, chown};
+    chown(path, None, Some(gid))?;
+    if let Some(directory) = runtime {
+        chown(directory, None, Some(gid))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o710))?;
     }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
 }
 
 /// The public view returned by `status --nodes/--groups/--elections`.
@@ -319,6 +307,10 @@ pub struct ViewError {
 }
 
 async fn request(request: &Request) -> anyhow::Result<ViewResponse> {
+    tokio::time::timeout(std::time::Duration::from_secs(6), exchange(request)).await?
+}
+
+async fn exchange(request: &Request) -> anyhow::Result<ViewResponse> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let mut stream = tokio::net::UnixStream::connect(socket_path())
@@ -398,11 +390,6 @@ pub async fn reset(election: &str) -> anyhow::Result<Value> {
             .map_or_else(|| "unknown error".to_owned(), |error| error.message);
         anyhow::bail!("{error}")
     }
-}
-
-/// Removes the socket on shutdown.
-pub fn remove_socket() {
-    let _ = std::fs::remove_file(socket_path());
 }
 
 /// Lists all live elections when `daer elect` is invoked without arguments.
@@ -707,6 +694,42 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    #[test]
+    fn delegation_survives_snapshot_refresh_without_granting_status_access() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = test_support::Scratch::new("admin");
+        let runtime = dir.path();
+        let admin = runtime.join("admin.sock");
+        let status = runtime.join("control.sock");
+        let state = runtime.join("state.json");
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        crate::private_fs::ensure_dir(runtime).unwrap();
+        let _admin = crate::local_rpc::bind_private(&admin).unwrap();
+        let _status = crate::local_rpc::bind_private(&status).unwrap();
+        assert_eq!((mode(runtime), mode(&admin)), (0o700, 0o600));
+        delegate(&admin, Some(runtime), runtime.metadata().unwrap().gid()).unwrap();
+        for data in [b"1", b"2"] {
+            crate::private_fs::write_atomic(&state, data).unwrap();
+            assert_eq!((mode(runtime), mode(&admin)), (0o710, 0o660));
+            assert_eq!((mode(&state), mode(&status)), (0o600, 0o600));
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_frames_can_span_reads_but_must_fit_the_budget() {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let (sent, received) = tokio::join!(
+            writer.write_all(br#"{"command":"reset"}"#),
+            read_request(reader)
+        );
+        sent.unwrap();
+        assert_eq!(received.unwrap().command, "reset");
+        for invalid in [b"{".as_slice(), b"?", &[b' '; 8192]] {
+            assert!(read_request(invalid).await.is_err());
+        }
+    }
+
     fn temp(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "daer-control-{name}-{}-{}.sock",
@@ -779,7 +802,7 @@ mod tests {
 
         task.abort();
         let _ = task.await;
-        let _ = std::fs::remove_file(&socket);
+        assert!(!socket.exists());
         let _ = std::fs::remove_file(&state);
         // SAFETY: same single-threaded test scope as the `set_var` calls above.
         unsafe {

@@ -38,6 +38,8 @@ The datagram seam is the flow facts plus the first payload:
 
 ```rust
 pub trait DatagramRouter: Send + Sync + std::fmt::Debug {
+    fn refusal_epoch(&self) -> (u64, u64) { (0, 0) }
+
     fn open_datagram<'a>(
         &'a self,
         facts: FlowFacts,
@@ -52,7 +54,10 @@ pub trait DatagramRouter: Send + Sync + std::fmt::Debug {
 - `daer-control::domain::DomainResolver` owns Fake-IP, DNS snooping, ambiguity and the
   bounded first-datagram parse.
 - `Router::open_datagram_with_payload` resolves the domain, logs its source, evaluates the
-  routing program, selects the outbound and returns one `DatagramLeg`.
+  routing program and returns a session, a local reply, a silent drop or a request
+  for [bounded feedback](0060-udp-rejection-feedback.md).
+  [ADR-0059](0059-datagram-admission.md) specifies admission after selection,
+  typed retry instructions and the opaque epoch for cached refusals.
 - The relay never learns where the name came from. It forwards bytes and keeps its session
   table.
 

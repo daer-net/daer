@@ -146,7 +146,7 @@ where
                 continue;
             }
             Err(RelayError::Accept(error)) if is_resource_exhausted(&error) => {
-                metrics.exhausted.fetch_add(1, Ordering::Relaxed);
+                metrics.record_exhaustion();
                 daer_observe::warn!(daer_observe::EventCode::FlowAcceptResourceExhausted,%error, "accept failed on a resource limit; backing off");
                 tokio::time::sleep(EXHAUSTION_BACKOFF).await;
                 continue;
@@ -223,7 +223,7 @@ where
                 continue;
             }
             Err(RelayError::Accept(error)) if is_resource_exhausted(&error) => {
-                metrics.exhausted.fetch_add(1, Ordering::Relaxed);
+                metrics.record_exhaustion();
                 daer_observe::warn!(daer_observe::EventCode::FlowAcceptResourceExhausted,%error, "accept failed on a resource limit; backing off");
                 tokio::time::sleep(EXHAUSTION_BACKOFF).await;
                 continue;
@@ -345,6 +345,10 @@ impl Metrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_exhaustion(&self) {
+        self.bump(&self.exhausted);
+    }
+
     /// Records a flow that ended without finishing its work.
     pub(crate) fn record_abnormal_end(&self) {
         self.bump(&self.panicked);
@@ -372,7 +376,7 @@ pub struct ServeStats {
     pub rejected: u64,
     /// Flows whose outbound leg could not be opened.
     pub failed: u64,
-    /// Accept failures caused by a resource limit, retried after a backoff.
+    /// Resource exhaustion during accept or admission to the supervisor.
     pub exhausted: u64,
     /// Flow tasks that ended by panicking.
     pub panicked: u64,

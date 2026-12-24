@@ -58,9 +58,9 @@ fn tool(name: &str) -> Option<PathBuf> {
 }
 
 fn gated() -> bool {
-    if std::env::var_os("DAER_NETNS_TEST").is_none() {
+    if std::env::var("DAER_NETNS_TEST").as_deref() != Ok("1") {
         eprintln!(
-            "skipping: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns named \
+            "skipped: set DAER_NETNS_TEST=1 in a disposable namespace; this test owns named \
              network namespaces and a veth pair"
         );
         return false;

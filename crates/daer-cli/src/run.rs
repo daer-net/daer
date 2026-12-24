@@ -58,6 +58,8 @@ pub struct RunOptions {
     pub object: PathBuf,
     /// Serve without attaching the kernel program.
     pub no_datapath: bool,
+    /// Enable active denial feedback at the private ingress.
+    pub udp_reject: bool,
     /// Report what would happen and change nothing.
     ///
     /// A dry run builds the generation, validates the object and reads the capabilities, then
@@ -179,7 +181,7 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     // synthetic addresses were unknown to the router, so Fake-IP could never work through
     // the daemon. One pool for the process also survives a reload, which is what a client's
     // open connections to a synthetic address require.
-    let (dns, fake_ip, snooper, dns_resolver) =
+    let (mut dns, fake_ip, snooper, dns_resolver) =
         start_dns(&loaded, &options, socket_config.clone()).await?;
     // Runtime election overrides are process state, not configuration. Load them before
     // the first generation so a pinned election is serving from the first packet, and
@@ -217,6 +219,10 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     for warning in daemon.generation().warnings() {
         daer_observe::warn!(daer_observe::EventCode::DaemonConfigWarning,%warning, "configuration warning");
     }
+    // An operator can signal immediately after observing daemon.listening.
+    // Register before publishing the port, including during datapath setup.
+    #[cfg(unix)]
+    let signals = Signals::install()?;
     daer_observe::info!(daer_observe::EventCode::DaemonListening,
         port = daemon.port,
         so_mark = ?so_mark,
@@ -246,6 +252,10 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
             attached: true,
             skipped: Vec::new(),
         };
+        if options.udp_reject {
+            attached
+                .enable_udp_feedback(&daemon, so_mark.context("missing feedback socket mark")?)?;
+        }
         telemetry = Some(attached.take_telemetry().map_err(anyhow::Error::msg)?);
         Some(attached)
     };
@@ -296,10 +306,19 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     let bpf_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let telemetry_task = telemetry
         .map(|telemetry| spawn_datapath_telemetry(telemetry, std::sync::Arc::clone(&bpf_snapshot)));
-    let status_task = crate::status::spawn_socket();
+    // Publish this run before accepting status requests or signalling readiness.
+    let (status, snapshots) = tokio::sync::watch::channel(write_state(
+        &daemon,
+        dns.as_ref(),
+        &bpf_snapshot,
+        run_started,
+    ));
+    let status_task = crate::status::spawn_socket(snapshots);
     let admin_task = crate::control::spawn_admin(daemon.generations());
 
     let result = serve_until_signal(ServeInputs {
+        #[cfg(unix)]
+        signals,
         daemon: &daemon,
         config: &loaded,
         options: &options,
@@ -308,26 +327,20 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         health: &mut health,
         resolved_pool: &resolved.rule_providers.pool,
         notifier: &notifier,
-        dns: dns.as_ref(),
+        dns: dns.as_mut(),
         bpf: &bpf_snapshot,
+        status,
         started: run_started,
         socket_config: socket_config.clone(),
     })
     .await;
-    if let Some(task) = telemetry_task {
+    for task in [telemetry_task, status_task, admin_task]
+        .into_iter()
+        .flatten()
+    {
         task.abort();
         let _ = task.await;
     }
-    if let Some(task) = status_task {
-        task.abort();
-        let _ = task.await;
-    }
-    if let Some(task) = admin_task {
-        task.abort();
-        let _ = task.await;
-    }
-    crate::status::remove_socket();
-    crate::control::remove_socket();
     health.stop();
     if let Some(dns) = dns {
         dns.stop().await;
@@ -337,6 +350,39 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     // routes and sysctls, `Daemon` closes the listeners, and `IngressNamespace` deletes the
     // namespace. There is no explicit teardown path for a caller to forget.
     result
+}
+
+fn worker_status(load: daer_observe::capacity::Occupancy) -> serde_json::Value {
+    serde_json::json!({
+        "current": load.current,
+        "peak": load.peak,
+        "limit": load.limit,
+        "saturations": load.saturations,
+    })
+}
+
+/// Linux procfs is optional for diagnostics. An unreadable metric is unknown, never zero.
+fn process_status() -> serde_json::Value {
+    let rss_kib = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                line.strip_prefix("VmRSS:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        });
+    // Exclude the directory descriptor opened by this measurement.
+    let fds = std::fs::read_dir("/proc/self/fd")
+        .ok()
+        .and_then(|mut entries| {
+            entries
+                .try_fold(0usize, |count, entry| entry.ok().map(|_| count + 1))?
+                .checked_sub(1)
+        });
+    serde_json::json!({"rss_kib": rss_kib, "fds": fds})
 }
 
 /// Writes the versioned status snapshot atomically.
@@ -349,10 +395,19 @@ fn write_state(
     dns: Option<&DnsHandle>,
     bpf: &std::sync::Arc<std::sync::Mutex<Option<daer_ebpf::telemetry::BpfCounters>>>,
     started: Instant,
-) {
+) -> Arc<str> {
     let generation = daemon.generation();
     let stats = daemon.stats();
-    let datagram = daemon.datagram_stats().map(|stats| stats.snapshot());
+    let admission = daemon.supervisor.admission();
+    let datagram_stats = daemon.datagram_stats();
+    let datagram = datagram_stats.as_ref().map(|stats| stats.snapshot());
+    let dns_workers = dns.map(|server| {
+        let stats = server.resolver.stats();
+        serde_json::json!({
+            "tcp": worker_status(stats.tcp_workers()),
+            "udp": worker_status(stats.udp_workers()),
+        })
+    });
     let dns = dns.map(|dns| dns.resolver.stats().snapshot());
     let bpf = bpf
         .lock()
@@ -364,8 +419,34 @@ fn write_state(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
 
+    let udp = datagram_stats
+        .as_ref()
+        .zip(datagram)
+        .map(|(stats, snapshot)| {
+            serde_json::json!({
+                "session_limit": stats.session_limit(),
+                "peak_sessions": snapshot.peak_sessions,
+                "workers": worker_status(stats.workers()),
+                "worker_drops": snapshot.workers_full,
+                "session_drops": snapshot.sessions_full,
+            })
+        });
+    let capacity = serde_json::json!({
+        "process": process_status(),
+        "tcp": {
+            "limit": admission.limit,
+            "peak": admission.peak,
+            "denied": admission.denied,
+        },
+        "udp": udp,
+        "dns": dns_workers,
+        "bpf_failures": bpf.as_ref().map(daer_ebpf::telemetry::BpfCounters::capacity_failures),
+    });
     let value = serde_json::json!({
         "schema": 1,
+        "sampled_at_ms": crate::status::timestamp_ms(),
+        "capacity": capacity,
+        "event_suppressed":daer_observe::counters::suppressed(),
         "run_id": daemon.ids.run_id().to_string(),
         "pid": std::process::id(),
         "uptime_secs": started.elapsed().as_secs(),
@@ -384,6 +465,7 @@ fn write_state(
         },
         "datapath": {
             "attached": daemon.datapath.is_attached(),
+            "udp_reject": daemon.datagrams.as_ref().is_some_and(|ingress| ingress.feedback_enabled()),
             "skipped": daemon.datapath.skipped,
             "port": daemon.port,
             "namespace": daemon.ingress().map(|ingress| ingress.namespace.name()),
@@ -400,7 +482,12 @@ fn write_state(
             "to_upstream": stats.to_upstream,
             "to_client": stats.to_client,
             "sessions_opened": stats.sessions_opened,
+            "active_sessions": stats.active_sessions,
             "dropped_full": stats.dropped_full,
+            "dropped_policy": stats.dropped_policy,
+            "reject_submitted": stats.reject_submitted,
+            "reject_suppressed": stats.reject_suppressed,
+            "reject_failed": stats.reject_failed,
             "dropped_failed": stats.dropped_failed,
         })),
         "dns": dns.map(|stats| serde_json::json!({
@@ -424,10 +511,8 @@ fn write_state(
     });
 
     let state_path = crate::status::state_path();
-    let result = (|| -> std::io::Result<()> {
-        crate::private_fs::write_atomic(&state_path, &serde_json::to_vec_pretty(&value)?)
-    })();
-    if let Err(error) = result {
+    let bytes: Arc<str> = format!("{value:#}\n").into();
+    if let Err(error) = crate::private_fs::write_atomic(&state_path, bytes.as_bytes()) {
         daer_observe::debug!(
             daer_observe::EventCode::DaemonStateWriteFailed,
             path = %state_path.display(),
@@ -435,6 +520,7 @@ fn write_state(
             "could not write the runtime state snapshot"
         );
     }
+    bytes
 }
 
 /// How often the datapath ring is drained and how often counters are snapshotted.
@@ -605,24 +691,28 @@ async fn start_dns(
     let mut udp_shutdown = shutdown.subscribe();
     let mut tcp_shutdown = shutdown.subscribe();
     let address = plan.address;
-    let udp = {
+    let (socket, listener) = daer_dns::bind_listeners(address)
+        .await
+        .context("bind DNS listeners")?;
+    let mut tasks = tokio::task::JoinSet::new();
+    {
         let resolver = std::sync::Arc::clone(&resolver);
-        tokio::spawn(async move {
-            daer_dns::serve_udp(resolver, address, async move {
+        tasks.spawn(async move {
+            daer_dns::serve_udp_on(socket, resolver, async move {
                 let _ = udp_shutdown.recv().await;
             })
             .await
-        })
-    };
-    let tcp = {
+        });
+    }
+    {
         let resolver = std::sync::Arc::clone(&resolver);
-        tokio::spawn(async move {
-            daer_dns::serve_tcp(resolver, address, async move {
+        tasks.spawn(async move {
+            daer_dns::serve_tcp_on(listener, resolver, async move {
                 let _ = tcp_shutdown.recv().await;
             })
             .await
-        })
-    };
+        });
+    }
     daer_observe::info!(daer_observe::EventCode::DaemonDnsStarted,
         plan = %plan.describe(),
         fake_ip = fake_ip.is_enabled(),
@@ -632,8 +722,7 @@ async fn start_dns(
     Ok((
         Some(DnsHandle {
             shutdown,
-            udp,
-            tcp,
+            tasks,
             resolver,
         }),
         Some(fake_ip),
@@ -644,22 +733,20 @@ async fn start_dns(
 
 /// The running DNS server, stopped on shutdown.
 ///
-/// Holds the broadcast sender rather than the tasks' join handles: dropping the sender makes
-/// every receiver's `recv` return, which is how the two servers stop together.
+/// The set cancels both listeners on any early return from startup.
 struct DnsHandle {
     shutdown: tokio::sync::broadcast::Sender<()>,
-    udp: tokio::task::JoinHandle<Result<(), daer_dns::ServerError>>,
-    tcp: tokio::task::JoinHandle<Result<(), daer_dns::ServerError>>,
+    tasks: tokio::task::JoinSet<Result<(), daer_dns::ServerError>>,
     /// The resolver behind both servers, for the live snapshot.
     resolver: std::sync::Arc<daer_dns::Resolver>,
 }
 
 impl DnsHandle {
     /// Signals both servers and waits for them.
-    async fn stop(self) {
+    async fn stop(mut self) {
         let _ = self.shutdown.send(());
-        for handle in [self.udp, self.tcp] {
-            match handle.await {
+        while let Some(result) = self.tasks.join_next().await {
+            match result {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     daer_observe::warn!(daer_observe::EventCode::DaemonDnsStoppedWithError,%error, "dns server stopped with an error")
@@ -737,6 +824,7 @@ async fn report_plan(
 
     let param = preflight::planned_param(plan.socket_mark);
     daer_observe::info!(daer_observe::EventCode::DryRunListen,
+        udp_reject = options.udp_reject,
         so_mark = ?plan.socket_mark,
         control_plane_pid = param.control_plane_pid,
         "would listen for redirected flows"
@@ -778,7 +866,7 @@ async fn report_plan(
         "{pair_state}"
     );
 
-    match preflight::privileged_blocker(plan.capabilities) {
+    match preflight::privileged_blocker(plan.capabilities, options.udp_reject) {
         None => daer_observe::info!(
             daer_observe::EventCode::DryRunCapabilitiesPresent,
             "capabilities present: `daer run` would bind, create the pair and attach here"
@@ -841,7 +929,11 @@ async fn attach(
         device_ifindex: ingress.device_ifindex,
         netns_id: 0,
         peer_mac: ingress.peer_mac,
-        padding_after_mac: [0, 0],
+        feedback_port: if options.udp_reject {
+            daer_primitives::net::HTTPS_PORT
+        } else {
+            0
+        },
         // `redirect_peer` needs a kernel new enough to have `bpf_redirect_peer`; the object
         // carries a probe for it, and leaving it off is the safe default that still works.
         use_redirect_peer: false,
@@ -925,12 +1017,38 @@ fn resolve_object_path_in(
 /// One definition in `daer-primitives`: `0x6461_6572` is the ASCII bytes `daer`.
 pub use daer_primitives::consts::DEFAULT_SOCKET_MARK;
 
+#[cfg(unix)]
+struct Signals {
+    hangup: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    sigusr1: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn install() -> anyhow::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            hangup: signal(SignalKind::hangup()).context("cannot install a SIGHUP handler")?,
+            terminate: signal(SignalKind::terminate())
+                .context("cannot install a SIGTERM handler")?,
+            interrupt: signal(SignalKind::interrupt())
+                .context("cannot install a SIGINT handler")?,
+            sigusr1: signal(SignalKind::user_defined1())
+                .context("cannot install a SIGUSR1 handler")?,
+        })
+    }
+}
+
 /// The daemon state the signal/reload loop needs.
 ///
 /// Grouped rather than passed one by one because the loop hands the same objects to the
 /// serving future, `reload` and the provider-refresh path. A separate argument list is how one
 /// of those paths would eventually be given a stale generation or a second notifier.
 struct ServeInputs<'a> {
+    #[cfg(unix)]
+    signals: Signals,
     daemon: &'a Daemon,
     config: &'a daer_config::Config,
     options: &'a RunOptions,
@@ -939,7 +1057,8 @@ struct ServeInputs<'a> {
     health: &'a mut HealthScheduler,
     resolved_pool: &'a RuleProviderPool,
     notifier: &'a Notifier,
-    dns: Option<&'a DnsHandle>,
+    dns: Option<&'a mut DnsHandle>,
+    status: tokio::sync::watch::Sender<Arc<str>>,
     bpf: &'a std::sync::Arc<std::sync::Mutex<Option<daer_ebpf::telemetry::BpfCounters>>>,
     started: Instant,
     socket_config: SocketConfig,
@@ -948,6 +1067,14 @@ struct ServeInputs<'a> {
 /// Serves until a signal, reloading on `SIGHUP` or provider refresh interval.
 async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
     let ServeInputs {
+        #[cfg(unix)]
+            signals:
+            Signals {
+                mut hangup,
+                mut terminate,
+                mut interrupt,
+                mut sigusr1,
+            },
         daemon,
         config,
         options,
@@ -956,31 +1083,16 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
         health,
         resolved_pool,
         notifier,
-        dns,
+        mut dns,
+        status,
         bpf,
         started,
         socket_config,
     } = inputs;
-    #[cfg(unix)]
-    let mut hangup = {
-        use tokio::signal::unix::{SignalKind, signal};
-        signal(SignalKind::hangup()).context("cannot install a SIGHUP handler")?
-    };
-    #[cfg(unix)]
-    let mut terminate = {
-        use tokio::signal::unix::{SignalKind, signal};
-        signal(SignalKind::terminate()).context("cannot install a SIGTERM handler")?
-    };
-    #[cfg(unix)]
-    let mut sigusr1 = {
-        use tokio::signal::unix::{SignalKind, signal};
-        signal(SignalKind::user_defined1()).context("cannot install a SIGUSR1 handler")?
-    };
-
     let serve = daemon.serve(async move {
         #[cfg(unix)]
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+            _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
         }
         #[cfg(not(unix))]
@@ -996,6 +1108,15 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
     } else {
         notifier.ready("serving; the kernel datapath is attached");
     }
+    daer_observe::info!(daer_observe::EventCode::DaemonReady,
+        run_id = %daemon.ids.run_id(),
+        generation = %daemon.generation().id(),
+        datapath = daemon.datapath.is_attached(),
+        port = daemon.port,
+        namespace = daemon.ingress().map(|ingress| ingress.namespace.name()),
+        so_mark = ?router_options.so_mark,
+        "daemon ready"
+    );
     // systemd arms the watchdog when `READY=1` arrives, so the pings start after that.
     let _watchdog = notifier.watchdog_handle();
 
@@ -1012,17 +1133,26 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
     if let Some(ticker) = &mut provider_ticker {
         ticker.reset();
     }
-    // `/run/daer/state.json` is the crash fallback for `daer status`. It is written on a
-    // timer rather than on every flow: the live socket is the exact answer, the file is the
-    // last known state when the process is gone.
+    // The live socket and crash fallback share each periodic sample.
     let mut state_ticker = tokio::time::interval(Duration::from_secs(5));
     state_ticker.reset();
-    write_state(daemon, dns, bpf, started);
+    state_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         #[cfg(unix)]
         tokio::select! {
+            result = async {
+                match dns.as_deref_mut() {
+                    Some(server) => server.tasks.join_next().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                notifier.stopping("required DNS listener stopped");
+                result.context("missing DNS tasks")?.context("DNS task failed")?.context("DNS listener failed")?;
+                anyhow::bail!("DNS listener stopped unexpectedly");
+            }
             result = &mut serve => {
+                if result.is_err() { notifier.stopping("required relay stopped"); }
                 result.map_err(|error| anyhow::anyhow!("the accept loop stopped: {error}"))?;
                 // Live flows are owned by the supervisor, not by the loop, so stopping the
                 // loop leaves them relaying. Draining is what keeps a shutdown from
@@ -1127,7 +1257,7 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
                 // untouched: a typo must not stop a working proxy.
             }
             _ = state_ticker.tick() => {
-                write_state(daemon, dns, bpf, started);
+                status.send_replace(write_state(daemon, dns.as_deref(), bpf, started));
             }
             _ = async {
                 match &mut provider_ticker {

@@ -81,6 +81,14 @@ A configuration naming an obfuscation daer does not implement is a load-time err
 
 - `session_id` is allocated from a process-wide counter, one per UDP flow, and released
   with the flow.
+- The HTTP/3 client owns the authentication exchange. Its driver must stop
+  before Hysteria reads raw QUIC datagrams. Otherwise it can consume a reply
+  as an HTTP/3 frame and close the connection with `H3_MESSAGE_ERROR`.
+- One receiver per QUIC connection routes replies by session ID. Each session
+  reassembles up to 4096 bytes and queues up to 32 replies. A full queue
+  drops the newest reply and records `flow.hysteria_reply_queue_full`.
+  The [live test](../../tests/e2e/protocols_hysteria2_live.rs) sends a fragmented
+  packet and a second session's packet, then reads the replies in reverse order.
 - Outbound datagrams larger than the negotiated datagram size are split per
   `core/internal/frag` (`frag_id` from 0, shared `packet_id`), and inbound fragments are
   reassembled with the reference's single-packet window.
@@ -119,12 +127,10 @@ So:
 | `actual_tx = min(server_rx, max_tx)` | `max_tx` only (`up-mbps`). `server_rx` is read and exposed as `Hysteria2Connector::server_rx`, and no controller consumes it |
 | `RxAuto` ⇒ use the configured controller instead of Brutal | not distinguished: `congestion = "brutal"` always builds Brutal |
 
-Both are conservative — a `min(..)` that omits one term can only send *faster* than the reference
-would when the server caps below `up-mbps`, and the operator set `up-mbps` precisely to bound that.
-Neither is silent: ADR-0006's rule is that a key either takes effect or is not in the model, and
-`down-mbps` *does* take effect — it is the value sent to the server in `Hysteria-CC-RX`, which is
-what the node uses to size *its* send window. What does not happen is the reply feeding back into
-ours.
+If the server advertises a lower rate, the configured send window can exceed
+its limit. Operators must choose `up-mbps` accordingly. The client advertises
+`down-mbps` to the server in `Hysteria-CC-RX`. A download rate alone cannot
+configure Brutal.
 
 **6. Port hopping rotates the *source* port; the destination stays where the dial put it.**
 

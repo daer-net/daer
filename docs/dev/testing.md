@@ -40,7 +40,7 @@ in the test flow, and it exists because nextest cannot replace it.
 The artifact layer is newer than the pyramid and exists because of INC-0002: `packaging/`
 and the object compile were only exercised by the release workflow, on a tag, so a packager
 that could not run remained undetected until the release. The `package` job now produces the
-three release artifacts on every push, unpacks them, runs `daer check` against the installed
+binary and datapath source archives on every push, unpacks them, runs `daer check` against the installed
 configuration and object, and diffs two consecutive runs to prove the archives are
 byte-for-byte reproducible. It is not a test of the product's behaviour; it is a test of the
 thing an operator actually downloads.
@@ -274,14 +274,20 @@ the commands there are the precise local equivalents of the CI jobs. Host prepar
 | :--- | :--- | :--- |
 | `test` | L1 + doc | unit tests and doctests pass |
 | `integration` | L2 | real components compose over loopback; the test architecture audit runs here |
-| `kernel-datapath` | L3 | object loads, TCX attaches, in-kernel datapath cases, REALITY/Vision interop |
+| `kernel-datapath` | L3 | object loads, TCX attaches, in-kernel datapath cases, Xray and Hysteria 2 interop |
 | `e2e-ingress` | L3 | transparent TCP/IPv4/UDP4/UDP6, private ingress lifecycle, `SIGHUP` reload |
 | `ebpf-object` | L3 | the built object satisfies the ABI and the unprivileged preflight |
 
 A green `test` job alone is not a delivery claim. The release gate remains
 [Production Readiness](production-readiness.md).
 
----
+### Protocol reference servers
+
+The protocol gate runs five suites against local reference processes. To reproduce
+it, put Xray and Hysteria on `PATH` or set `XRAY_BIN` and `HYSTERIA_BIN` to the
+executables. Install OpenSSL for temporary certificates and `ss` from iproute2
+for UDP readiness. CI pins the downloads and checks their SHA-256 digests.
+Every suite must select tests and complete without a `skipped: ` message.
 
 ## 8. Known gaps
 
@@ -314,3 +320,146 @@ be the softened claim ADR-0007 exists to prevent.
    name to the matching CI job's `e2e` command.
 6. If the test changes a system invariant, update `docs/dev/invariants.md` and the ADR that
    owns it.
+
+## QUIC fallback experiment
+
+[ADR-0059](../adr/0059-datagram-admission.md) records the measurements. This optional
+browser experiment isolates client behavior from the privileged ingress tests.
+It uses Chrome, OpenSSL, Python 3.11 or later and aioquic. Run it as an ordinary
+user on a machine with IPv4 and IPv6 loopback.
+
+```sh
+lab="$(mktemp -d)"
+python3 -m venv "$lab/venv"
+"$lab/venv/bin/python" -m pip install aioquic==1.10.0
+for host in 127.0.0.1 ::1; do
+    timeout 180 "$lab/venv/bin/python" tests/fixtures/quic_fallback.py --host "$host" --rounds 10
+done
+```
+
+Use `--browser PATH` for a different Chrome executable. For Flatpak Chrome, add
+`--profile-parent "$HOME/.var/app/com.google.Chrome/cache"` so the browser and
+harness can access the same temporary profiles. The fixture creates a temporary
+certificate, pins its public key for the child browser and removes each profile
+and netlog when the trial ends.
+
+Each round shuffles three cases. A page over TLS closes its TCP connection before
+the browser requests a subresource. The baseline omits Alt-Svc. The other cases
+advertise HTTP/3 on the same ephemeral port. A bound UDP socket stays silent in
+one case and the kernel reports a closed UDP port in the other. For the warm
+condition, Chrome first fetches a script over HTTP/3 from another loopback port.
+Only that origin is forced to use QUIC.
+
+The fixture checks the warm-up protocol, verifies UDP arrival at the silent sink,
+checks for a Chrome UDP refusal in the closed-port case and rejects unexpected
+UDP traffic at the baseline origin. It reports the measured resource's
+`responseStart - startTime` in milliseconds. Compare distributions within the
+same browser version. A difference in latency is an observation, never a CI
+pass condition.
+
+## UDP rejection through the real redirect
+
+The `e2e-ingress` job and `cargo xtask e2e ingress` run [the isolated fixture](../../tests/fixtures/udp_feedback.sh).
+After building the daemon, object and E2E binary, pass the executable printed by
+`cargo test --test e2e --no-run` as the sole argument to
+`sudo sh tests/fixtures/udp_feedback.sh`. Use a disposable Linux runner with
+TCX, cgroup v2, iproute2 and util-linux. The fixture unshares network, mount
+and PID namespaces and times out after 90 seconds. It runs the same socket
+test locally and from a LAN namespace with the feature disabled and enabled.
+
+The negative controls include an unrelated connected socket, a repeated
+datagram, a blocked destination and a short datagram. The fixture checks
+status after the five-second sampling interval and requires clean shutdown.
+A missing redirect cannot pass the active arm. The silent arm also requires
+the daemon's policy counters to account for the packets.
+
+For the optional browser experiment, use the same configuration in a disposable
+VM. Move the `other` veth into a separate origin namespace with the fixture's
+gateway MAC and addresses `192.0.2.2/24` and `2001:db8:1::2/64`. Set its default
+routes via the WAN addresses of the daemon host. Enable loopback in the origin
+and client namespaces. Run the Python fixture in the origin namespace with
+permission to bind port 443. Supply a `--browser` wrapper that enters the
+host or LAN network namespace before launching the browser. Share the profile
+directory across those namespaces. Run each address with the daemon flag
+absent for `drop` and present for `reject`.
+
+```sh
+timeout 90 python3 tests/fixtures/quic_fallback.py --host 192.0.2.2 --redirect reject --rounds 5 --browser /path/to/wrapper
+```
+
+The origin keeps UDP/443 bound for both arms. Any UDP delivery there fails
+the experiment. Check one protocol denial per trial in the daemon debug log
+to rule out a browser that skipped UDP. NetLog must show a UDP refusal only
+in the active arm. [ADR-0060](../adr/0060-udp-rejection-feedback.md) records the results.
+
+## Automated service acceptance
+
+The readiness fixture also runs a client as UID 65534. The delegated group can
+query the admin socket. Dropping the group must prevent that query, and even
+a group member must be denied the full status socket.
+
+Build the daemon and object, then run the [disposable lab](../../tests/fixtures/delivery.sh)
+on a dedicated Linux runner with BTF, TCX, cgroup v2, Xray, Python 3.10+, iproute2,
+bpftool, curl, util-linux, coreutils and nftables. The fixture creates private mount,
+network and PID namespaces. Kernel BPF and cgroup operations still require host
+privileges. The CI kernel job supplies the reference Xray version.
+
+```bash
+cargo build --locked -p daer-cli --bin daer
+cargo xtask ebpf
+PYTHONPATH=scripts python3 tests/fixtures/acceptance_test.py
+sudo sh tests/fixtures/delivery.sh
+```
+
+The lab generates an ephemeral UUID and key pair and runs Xray, a TLS target and
+HTTP origins on the far side of a veth. It needs no subscription or external node.
+Both ports return 200. Only the measured socket must match a proxy decision,
+selected lab node and clean bidirectional completion. A further 300 requests
+exercise recovery before the SIGKILL and topology comparison. The DNS matrix
+also checks three port conflicts and one successful start.
+
+The [release workflow](../../.github/workflows/release.yml) requires CI before
+packaging. A fresh hosted VM per architecture runs the [lifecycle fixture](../../tests/fixtures/lifecycle.sh)
+with a baseline and candidate archive. It writes system directories and requires
+a disposable VM. The candidate comes from the verified build job. For offline
+installation use `scripts/install.sh --archive FILE SHA256` with the expected digest
+obtained independently from the trusted release. A checksum alone does not establish
+the publisher's identity.
+
+### Load and soak
+
+The [lab](../../tests/fixtures/delivery.sh) accepts `--sample` for one minute
+or `--soak` for 24 hours after the burst. Each adds one local Vision exchange
+per second and a quiet drain. CI runs the minute sample. The long synthetic
+run checks repeatability on a dedicated machine. Its workload cannot qualify a
+site with a different traffic mix.
+
+For the site gate, warm the daemon, stop requests and allow sessions to expire.
+Run the [observer](../../scripts/soak.py) on the disposable target with a
+separate representative traffic generator. Begin traffic after the baseline
+appears, and stop at the drain message. Replace the example RSS, file descriptor
+and retained growth limits with budgets set before testing.
+
+```bash
+sudo timeout -k 10 87000 python3 scripts/soak.py --rss-mib 512 --fd-limit 8192 --growth-mib 64
+```
+
+The observer requires live socket snapshots, traffic every minute, stable run
+and map identities, unchanged error counters and recovery to baseline FDs
+with no live flows after drain. It reports shorter runs separately. Record
+map occupancy, client errors, latency percentiles and achieved throughput
+alongside the output. A map ID identifies the map, not its occupancy.
+
+Current process ceilings are 4,096 supervised TCP flows, 1,024 default UDP
+peers, 256 pending datagram sends or local replies combined, and 256 workers
+per explicit DNS transport. TCP DNS frame reads and writes have 30-second
+deadlines. The [readiness fixture](../../tests/fixtures/readiness.py) disables
+state-file publication, fills DNS TCP slots, checks UDP service and a queued TCP
+query, then checks recovery, the saturation event and a client bundle. The
+[burst fixture](../../tests/fixtures/delivery_lab.py) reports completed requests
+per second and nearest-rank p50, p95 and p99 request times. It checks that TCP
+flows, UDP sessions and UDP and DNS worker sets drain. See the
+[status fields](../how-to/diagnostics.md) for interpretation.
+
+The private JSON event log retains
+a current and a previous file of at most 16 MiB each.

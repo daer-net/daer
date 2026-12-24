@@ -2,6 +2,7 @@
 
 //! Transport dialers for one node: direct, SOCKS5, HTTP CONNECT, or proxy protocols.
 
+use daer_primitives::net::DatagramAdmission;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -309,6 +310,19 @@ impl NodeDialer {
         match &self.transport {
             NodeTransport::Proxy(dialer) => dialer.datagram_connector(),
             NodeTransport::Protocol(dialer) => dialer.datagram_connector(),
+        }
+    }
+
+    /// Ask the selected transport about this destination without dialing.
+    pub fn datagram_for(
+        &self,
+        destination: std::net::SocketAddr,
+    ) -> DatagramAdmission<Arc<dyn DatagramConnector>> {
+        match &self.transport {
+            NodeTransport::Proxy(dialer) => dialer
+                .datagram_connector()
+                .map_or(DatagramAdmission::Unsupported, DatagramAdmission::Forward),
+            NodeTransport::Protocol(dialer) => dialer.datagram_connector_for(destination.port()),
         }
     }
 }

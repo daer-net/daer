@@ -22,6 +22,7 @@ mod direct;
 mod error;
 mod filter;
 mod group;
+mod http_target;
 mod latency;
 mod node_dialer;
 mod node_graph;

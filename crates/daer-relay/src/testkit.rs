@@ -16,7 +16,9 @@ use daer_observe::{DialFailure, DialStage, diagnostic::codes};
 
 use crate::error::RelayError;
 use crate::inbound::FlowFacts;
-use crate::relay::datagram::{DatagramAction, DatagramLeg, DatagramRouter, OpenDatagram};
+use crate::relay::datagram::{
+    DatagramAction, DatagramFailure, DatagramLeg, DatagramRouter, OpenDatagram,
+};
 
 /// A datagram router that answers `direct` for everything.
 ///
@@ -54,11 +56,11 @@ impl DatagramRouter for RefusingRouter {
     ) -> OpenDatagram<'a> {
         let reason = self.0;
         Box::pin(async move {
-            Err::<DatagramAction, DialFailure>(DialFailure::new(
+            Err(DatagramFailure::Persistent(DialFailure::new(
                 DialStage::Policy,
                 codes::RELAY_DIAL_NO_NODE,
                 reason,
-            ))
+            )))
         })
     }
 }

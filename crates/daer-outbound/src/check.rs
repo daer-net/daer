@@ -53,66 +53,45 @@ pub enum Scheme {
     Https,
 }
 
-impl Scheme {
-    fn default_port(self) -> u16 {
-        match self {
-            Self::Http => 80,
-            Self::Https => 443,
-        }
-    }
-}
-
 /// A parsed `tcp_check_url`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckUrl {
-    scheme: Scheme,
+    target: Target,
     host: String,
     port: u16,
     path: String,
 }
 
 impl CheckUrl {
-    /// Parses `scheme://host[:port][/path]`. Only `http` and `https` are
-    /// accepted; check URLs are HTTP probes.
     pub fn parse(raw: &str) -> Result<Self, CheckError> {
-        let raw = raw.trim();
-        let Some((scheme, rest)) = raw.split_once("://") else {
-            return Err(CheckError::InvalidUrl(format!(
-                "{raw:?} has no scheme; expected http:// or https://"
-            )));
-        };
-        let scheme = match scheme.to_ascii_lowercase().as_str() {
-            "http" => Scheme::Http,
-            "https" => Scheme::Https,
-            other => {
-                return Err(CheckError::InvalidUrl(format!(
-                    "unsupported scheme {other:?}; expected http or https"
-                )));
-            }
-        };
-
-        let (authority, path) = match rest.find('/') {
-            Some(index) => (&rest[..index], &rest[index..]),
-            None => (rest, "/"),
-        };
-        if authority.is_empty() {
-            return Err(CheckError::InvalidUrl("missing host".to_owned()));
-        }
-
-        let (host, port) = split_authority(authority)?;
-        if host.is_empty() {
-            return Err(CheckError::InvalidUrl("missing host".to_owned()));
-        }
+        let (target, path) = crate::http_target::parse(raw)
+            .map_err(|message| CheckError::InvalidUrl(message.to_owned()))?;
+        let authority = target
+            .authority
+            .parse::<http::uri::Authority>()
+            .map_err(|_| CheckError::InvalidUrl("invalid dial authority".to_owned()))?;
+        let port = authority
+            .port_u16()
+            .ok_or_else(|| CheckError::InvalidUrl("missing dial port".to_owned()))?;
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
         Ok(Self {
-            scheme,
+            target,
             host,
-            port: port.unwrap_or(scheme.default_port()),
-            path: path.to_owned(),
+            port,
+            path,
         })
     }
 
     pub fn scheme(&self) -> Scheme {
-        self.scheme
+        if self.target.tls_server_name().is_some() {
+            Scheme::Https
+        } else {
+            Scheme::Http
+        }
     }
 
     pub fn host(&self) -> &str {
@@ -127,53 +106,20 @@ impl CheckUrl {
         &self.path
     }
 
-    /// The `host:port` authority, always with the port and with IPv6 brackets.
-    pub fn authority(&self) -> String {
-        if self.host.contains(':') {
-            format!("[{}]:{}", self.host, self.port)
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
+    pub fn authority(&self) -> &str {
+        &self.target.authority
     }
 
-    /// The `Host` header value: the port is omitted when it is the default.
-    pub fn host_header(&self) -> String {
-        if self.port == self.scheme.default_port() {
-            self.host.clone()
-        } else {
-            format!("{}:{}", self.host, self.port)
-        }
-    }
-}
-
-fn split_authority(authority: &str) -> Result<(String, Option<u16>), CheckError> {
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((host, rest)) = bracketed.split_once(']') else {
-            return Err(CheckError::InvalidUrl(format!(
-                "unterminated IPv6 literal in {authority:?}"
-            )));
+    /// Direct probes dial an IP, so they must supply the URL's Host explicitly.
+    pub fn host_header(&self) -> &str {
+        let suffix = match self.scheme() {
+            Scheme::Http => ":80",
+            Scheme::Https => ":443",
         };
-        let port = match rest.strip_prefix(':') {
-            Some(port) => Some(parse_port(port)?),
-            None if rest.is_empty() => None,
-            None => {
-                return Err(CheckError::InvalidUrl(format!(
-                    "unexpected {rest:?} after IPv6 literal"
-                )));
-            }
-        };
-        return Ok((host.to_owned(), port));
+        self.authority()
+            .strip_suffix(suffix)
+            .unwrap_or(self.authority())
     }
-
-    match authority.rsplit_once(':') {
-        Some((host, port)) => Ok((host.to_owned(), Some(parse_port(port)?))),
-        None => Ok((authority.to_owned(), None)),
-    }
-}
-
-fn parse_port(port: &str) -> Result<u16, CheckError> {
-    port.parse()
-        .map_err(|_| CheckError::InvalidUrl(format!("invalid port {port:?}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -251,32 +197,25 @@ impl HttpChecker {
     /// Applies daer's socket options (notably `SO_MARK`) to the probe sockets.
     #[must_use]
     pub fn with_socket_config(self, config: SocketConfig) -> Self {
-        let connector = TcpConnector::new()
-            .with_socket_config(config)
-            .with_connect_timeout(None);
-        let connector = TlsRouterConnector::new(connector).with_handshake_timeout(None);
-        let client = Client::new(
-            connector,
-            Pool::default(),
-            ClientConfig::default()
-                .with_max_redirects(0)
-                .with_h2_handshake_timeout(None),
-        );
         Self {
-            client,
-            method: self.method,
-            timeout: self.timeout,
+            client: Self::client(config),
+            ..self
         }
     }
 
+    fn client(config: SocketConfig) -> Client {
+        Client::builder()
+            .socket_config(config)
+            .connect_timeout(None)
+            .tls_handshake_timeout(None)
+            .h2_handshake_timeout(None)
+            .max_redirects(0)
+            .build()
+    }
+
     pub fn new(method: HttpMethod, timeout: Duration) -> Self {
-        let connector = TcpConnector::new().with_connect_timeout(None);
-        let connector = TlsRouterConnector::new(connector).with_handshake_timeout(None);
-        let config = ClientConfig::default()
-            .with_max_redirects(0)
-            .with_h2_handshake_timeout(None);
         Self {
-            client: Client::new(connector, Pool::default(), config),
+            client: Self::client(SocketConfig::default()),
             method,
             timeout,
         }
@@ -309,41 +248,27 @@ impl HttpChecker {
             .with_max_redirects(0)
             .with_h2_handshake_timeout(None);
         let client = Client::new(connector, Pool::default(), config);
-        let target = match url.scheme() {
-            Scheme::Http => Target::plain(url.host_header()),
-            Scheme::Https => Target::tls(url.host_header(), url.host().to_owned()),
-        };
-        let head = RequestHead::new(self.method.as_netune(), url.path())
-            .with_header("host", url.host_header());
-
-        let started = Instant::now();
-        let response = tokio::time::timeout(self.timeout, client.request(&target, head, None))
-            .await
-            .map_err(|_| CheckError::Timeout)?
-            .map_err(|err| {
-                if err.is_timeout() {
-                    CheckError::Timeout
-                } else {
-                    CheckError::Request(err.to_string())
-                }
-            })?;
-        let elapsed = started.elapsed();
-        drop(response);
-        Ok(TimeSpan::from_nanos(elapsed.as_nanos() as i64))
+        let head = RequestHead::new(self.method.as_netune(), url.path());
+        self.measure(&client, &url.target, head).await
     }
 
     /// Requests `url` from `addr` and returns the time to the response head.
     pub async fn check(&self, url: &CheckUrl, addr: IpAddr) -> Result<TimeSpan, CheckError> {
-        let authority = format!("{addr}:{}", url.port());
-        let target = match url.scheme() {
-            Scheme::Http => Target::plain(authority),
-            Scheme::Https => Target::tls(authority, url.host().to_owned()),
-        };
+        let mut target = url.target.clone();
+        target.authority = SocketAddr::new(addr, url.port()).to_string();
         let head = RequestHead::new(self.method.as_netune(), url.path())
             .with_header("host", url.host_header());
+        self.measure(&self.client, &target, head).await
+    }
 
+    async fn measure(
+        &self,
+        client: &Client,
+        target: &Target,
+        head: RequestHead,
+    ) -> Result<TimeSpan, CheckError> {
         let started = Instant::now();
-        let response = tokio::time::timeout(self.timeout, self.client.request(&target, head, None))
+        let response = tokio::time::timeout(self.timeout, client.request(target, head, None))
             .await
             .map_err(|_| CheckError::Timeout)?
             .map_err(|err| {
@@ -611,6 +536,8 @@ mod tests {
 
         let url = CheckUrl::parse("https://[2001:db8::1]:443/").expect("parses");
         assert_eq!(url.host(), "2001:db8::1");
+        assert_eq!(url.authority(), "[2001:db8::1]:443");
+        assert_eq!(url.host_header(), "[2001:db8::1]");
         assert_eq!(url.port(), 443);
     }
 

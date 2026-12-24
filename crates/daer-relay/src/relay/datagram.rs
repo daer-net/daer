@@ -37,7 +37,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -97,12 +97,33 @@ impl RelayOptions {
 pub struct DatagramStats {
     to_upstream: AtomicU64,
     to_client: AtomicU64,
-    dropped_full: AtomicU64,
+    active_sessions: AtomicU64,
+    peak_sessions: AtomicU64,
+    session_limit: std::sync::OnceLock<usize>,
+    workers: daer_observe::capacity::Workers<MAX_PENDING_DATAGRAMS>,
+    workers_full: AtomicU64,
+    sessions_full: AtomicU64,
+    dropped_policy: AtomicU64,
+    reject_submitted: AtomicU64,
+    reject_suppressed: AtomicU64,
+    reject_failed: AtomicU64,
     dropped_failed: AtomicU64,
     sessions_opened: AtomicU64,
 }
 
 impl DatagramStats {
+    /// Worker slots include local replies and sends, independent of session count.
+    #[must_use]
+    pub fn workers(&self) -> daer_observe::capacity::Occupancy {
+        self.workers.snapshot()
+    }
+
+    /// The configured ceiling once the receive loop has started.
+    #[must_use]
+    pub fn session_limit(&self) -> Option<usize> {
+        self.session_limit.get().copied()
+    }
+
     /// Payload bytes read from clients.
     #[must_use]
     pub fn to_upstream(&self) -> u64 {
@@ -124,10 +145,20 @@ impl DatagramStats {
     /// A consistent-enough point-in-time snapshot.
     #[must_use]
     pub fn snapshot(&self) -> DatagramSnapshot {
+        let sessions_full = self.sessions_full.load(Ordering::Relaxed);
+        let workers_full = self.workers_full.load(Ordering::Relaxed);
         DatagramSnapshot {
             to_upstream: self.to_upstream.load(Ordering::Relaxed),
             to_client: self.to_client.load(Ordering::Relaxed),
-            dropped_full: self.dropped_full.load(Ordering::Relaxed),
+            active_sessions: self.active_sessions.load(Ordering::Relaxed),
+            peak_sessions: self.peak_sessions.load(Ordering::Relaxed),
+            workers_full,
+            sessions_full,
+            dropped_full: sessions_full.saturating_add(workers_full),
+            dropped_policy: self.dropped_policy.load(Ordering::Relaxed),
+            reject_submitted: self.reject_submitted.load(Ordering::Relaxed),
+            reject_suppressed: self.reject_suppressed.load(Ordering::Relaxed),
+            reject_failed: self.reject_failed.load(Ordering::Relaxed),
             dropped_failed: self.dropped_failed.load(Ordering::Relaxed),
             sessions_opened: self.sessions_opened.load(Ordering::Relaxed),
         }
@@ -141,8 +172,24 @@ pub struct DatagramSnapshot {
     pub to_upstream: u64,
     /// Payload bytes written back to clients.
     pub to_client: u64,
-    /// Datagrams dropped because the session table was full.
+    /// Live UDP peers including peers being released.
+    pub active_sessions: u64,
+    /// High-water mark of live UDP peers.
+    pub peak_sessions: u64,
+    /// Subset of dropped_full rejected before session lookup.
+    pub workers_full: u64,
+    /// Subset of dropped_full rejected by the session table.
+    pub sessions_full: u64,
+    /// Datagrams dropped because the worker or session limit was reached.
     pub dropped_full: u64,
+    /// Intentional drops, including suppressed retransmissions.
+    pub dropped_policy: u64,
+    /// Port-unreachable messages accepted by the host socket.
+    pub reject_submitted: u64,
+    /// First denials without packet evidence or rate budget.
+    pub reject_suppressed: u64,
+    /// Errors submitting port-unreachable messages.
+    pub reject_failed: u64,
     /// Datagrams dropped because opening their session failed.
     pub dropped_failed: u64,
     /// Sessions successfully opened.
@@ -175,13 +222,22 @@ impl std::fmt::Debug for DatagramService {
     }
 }
 
+/// The decision plane owns retry semantics. Diagnostics only describe the failure.
+#[derive(Debug)]
+pub enum DatagramFailure {
+    /// Retry the next packet immediately.
+    Transient(DialFailure),
+    /// Suppress repeated attempts on the same flow for a bounded interval.
+    Persistent(DialFailure),
+}
+
 /// The boxed future a [`DatagramRouter`] returns when deciding how to handle a datagram.
 ///
 /// A named alias rather than the spelled-out `Pin<Box<dyn Future...>>`: the same type
 /// appears in the trait, in two implementations, and in the relay, and clippy is right that
 /// repeating it makes the signatures unreadable.
 pub type OpenDatagram<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<DatagramAction, DialFailure>> + Send + 'a>,
+    Box<dyn std::future::Future<Output = Result<DatagramAction, DatagramFailure>> + Send + 'a>,
 >;
 
 /// An asynchronous in-process reply for a single datagram (e.g. transparent `:53` DNS).
@@ -195,6 +251,10 @@ pub enum DatagramAction {
     /// Answer this single datagram asynchronously in-process without consuming a session
     /// table slot or spawning a long-lived reply pump.
     Reply(ReplyFuture),
+    /// Silently discard this flow and suppress retransmissions for a bounded interval.
+    Drop,
+    /// Request one bounded port-unreachable response when packet evidence is available.
+    Reject,
 }
 
 impl std::fmt::Debug for DatagramAction {
@@ -202,6 +262,8 @@ impl std::fmt::Debug for DatagramAction {
         match self {
             Self::Session(leg) => f.debug_tuple("Session").field(leg).finish(),
             Self::Reply(_) => f.write_str("Reply(..)"),
+            Self::Drop => f.write_str("Drop"),
+            Self::Reject => f.write_str("Reject"),
         }
     }
 }
@@ -251,6 +313,11 @@ impl std::fmt::Debug for DatagramLeg {
 /// UDP. Handing the relay a `domain: Option<&str>` made the transport participate in the
 /// decision and duplicated the TCP path.
 pub trait DatagramRouter: Send + Sync + std::fmt::Debug {
+    /// Opaque generation and revision. Fixed routers keep the default.
+    fn refusal_epoch(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Resolves the flow and opens its outbound leg from the first datagram payload.
     fn open_datagram<'a>(&'a self, facts: FlowFacts, initial_payload: &'a [u8])
     -> OpenDatagram<'a>;
@@ -277,6 +344,7 @@ struct SessionKey {
 
 /// One peer's established outbound session.
 struct Peer {
+    stats: Arc<DatagramStats>,
     /// The session correlation ID, taken from the first datagram that opened it.
     flow_id: daer_observe::FlowId,
     /// The outbound leg, shared with the reply pump that was spawned for it.
@@ -298,6 +366,7 @@ struct Peer {
 impl Drop for Peer {
     fn drop(&mut self) {
         if let Some(handle) = self.reply_pump.take() {
+            self.stats.active_sessions.fetch_sub(1, Ordering::Relaxed);
             handle.abort();
         }
     }
@@ -319,45 +388,33 @@ enum PeerOutcome {
     /// An existing or newly opened stateful session.
     Ready(Arc<Peer>),
     /// Handled statelessly in-process without touching the session table.
-    Replied,
+    Reply(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
     /// Dropped because `peers.len() >= max_sessions`.
     Full,
-    /// Dropped because routing refused or the outbound dial failed.
+    /// Dropped intentionally by the decision plane.
+    Dropped,
+    Rejected,
+    /// Dropped because routing refused with an error or the outbound dial failed.
     Failed,
 }
 
-/// Serves one transparent UDP ingress socket until `shutdown` resolves.
-///
-/// Stopping the relay drops the session table and aborts every live reply pump so no
-/// background task, receive buffer, or outbound socket outlives the relay.
-///
-/// # Errors
-///
-/// Returns [`RelayError::Socket`] only for an ingress failure that is not a
-/// per-datagram condition. One refused peer is counted in
-/// [`DatagramStats::snapshot`]'s `dropped_failed`, because a refused flow must not stop
-/// the socket serving the others.
+const MAX_PENDING_DATAGRAMS: usize = 256;
 const NEGATIVE_REFUSAL_TTL: Duration = Duration::from_secs(10);
 const NEGATIVE_REFUSAL_CAP: usize = 256;
 
-fn is_persistent_refusal(code: daer_observe::ErrorCode) -> bool {
-    use daer_observe::diagnostic::codes;
-    matches!(
-        code,
-        codes::RELAY_DIAL_UNSUPPORTED
-            | codes::RELAY_DIAL_NO_DATAGRAM
-            | codes::RELAY_DIAL_NO_NODE
-            | codes::RELAY_DIAL_UNKNOWN_ELECTION
-    )
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    Policy,
+    Failure,
 }
 
-/// Bounded short-TTL negative cache suppressing repeated identical persistent datagram
-/// refusals (such as QUIC retransmissions to an outbound node without datagram support)
-/// without muting transient errors or caching forever across reloads.
+type RefusalKey = ((u64, u64), SessionKey);
+
+/// Scope both outcomes to the same endpoints and configuration as the original decision.
 struct NegativeRefusalCache {
     ttl: Duration,
     cap: usize,
-    entries: HashMap<(IpAddr, SocketAddr), Instant>,
+    entries: HashMap<RefusalKey, (Instant, Refusal)>,
 }
 
 impl Default for NegativeRefusalCache {
@@ -375,37 +432,43 @@ impl NegativeRefusalCache {
         }
     }
 
-    fn is_suppressed(&mut self, key: (IpAddr, SocketAddr), now: Instant) -> bool {
-        match self.entries.get(&key) {
-            Some(&expires_at) if expires_at > now => true,
+    fn lookup(&mut self, key: RefusalKey, now: Instant) -> Option<Refusal> {
+        match self.entries.get(&key).copied() {
+            Some((expires_at, reason)) if expires_at > now => Some(reason),
             Some(_) => {
                 self.entries.remove(&key);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
-    fn record(&mut self, key: (IpAddr, SocketAddr), code: daer_observe::ErrorCode, now: Instant) {
-        if self.cap == 0 || self.ttl.is_zero() || !is_persistent_refusal(code) {
+    fn insert(&mut self, key: RefusalKey, reason: Refusal, now: Instant) {
+        if self.cap == 0 || self.ttl.is_zero() {
             return;
         }
         if self.entries.len() >= self.cap && !self.entries.contains_key(&key) {
-            self.entries.retain(|_, &mut expires_at| expires_at > now);
+            self.entries
+                .retain(|_, &mut (expires_at, _)| expires_at > now);
             if self.entries.len() >= self.cap
                 && let Some(oldest) = self
                     .entries
                     .iter()
-                    .min_by_key(|(_, expires_at)| *expires_at)
+                    .min_by_key(|(_, (expires_at, _))| *expires_at)
                     .map(|(k, _)| *k)
             {
                 self.entries.remove(&oldest);
             }
         }
-        self.entries.insert(key, now + self.ttl);
+        self.entries.insert(key, (now + self.ttl, reason));
     }
 }
 
+/// Serve UDP until shutdown. A per-flow refusal never stops the ingress socket.
+///
+/// # Errors
+///
+/// Returns a socket error if the ingress itself fails.
 pub async fn serve_datagrams(
     ingress: Arc<dyn DatagramIngress>,
     router: Arc<dyn DatagramRouter>,
@@ -415,6 +478,9 @@ pub async fn serve_datagrams(
 ) -> Result<(), RelayError> {
     let peers: Arc<Mutex<HashMap<SessionKey, Arc<Peer>>>> = Arc::new(Mutex::new(HashMap::new()));
     let negative_refusals = Arc::new(Mutex::new(NegativeRefusalCache::default()));
+    let mut workers = tokio::task::JoinSet::new();
+    let _ = stats.session_limit.set(options.max_sessions);
+    let occupancy = stats.workers.track();
     let mut buffer = vec![0u8; options.max_datagram_size];
     // A reap tick that does not depend on traffic: a silent relay would otherwise
     // never shrink its table, which is exactly the case where it grows.
@@ -431,6 +497,7 @@ pub async fn serve_datagrams(
     };
 
     loop {
+        occupancy.observe(workers.len());
         let received = tokio::select! {
             () = &mut shutdown => {
                 // Drain the table under the lock so every `Peer::drop` aborts its reply
@@ -454,6 +521,12 @@ pub async fn serve_datagrams(
                 }
                 continue;
             }
+            result = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Err(error)) = result {
+                    return Err(RelayError::Relay(std::io::Error::other(error)));
+                }
+                continue;
+            }
             received = ingress.recv(&mut buffer) => received,
         };
 
@@ -473,6 +546,13 @@ pub async fn serve_datagrams(
             }
             Err(error) => return Err(error),
         };
+        // Bound payload copies and outstanding writes independently of peer lifetime.
+        if workers.len() >= MAX_PENDING_DATAGRAMS {
+            stats.workers_full.fetch_add(1, Ordering::Relaxed);
+            daer_observe::warn!(daer_observe::EventCode::DatagramWorkersFull,
+                flow_id=%datagram.flow_id, limit=MAX_PENDING_DATAGRAMS,"datagram worker limit reached");
+            continue;
+        }
         let peer_address = datagram.source;
         let original_destination = datagram.destination;
         let received = datagram.len;
@@ -492,9 +572,12 @@ pub async fn serve_datagrams(
         .await
         {
             PeerOutcome::Ready(peer) => peer,
-            PeerOutcome::Replied => continue,
+            PeerOutcome::Reply(reply) => {
+                workers.spawn(reply);
+                continue;
+            }
             PeerOutcome::Full => {
-                service.stats.dropped_full.fetch_add(1, Ordering::Relaxed);
+                service.stats.sessions_full.fetch_add(1, Ordering::Relaxed);
                 daer_observe::warn!(
                     daer_observe::EventCode::DatagramTableFull,
                     flow_id = %datagram.flow_id,
@@ -503,6 +586,26 @@ pub async fn serve_datagrams(
                     max_sessions = service.options.max_sessions,
                     "datagram dropped: session table full"
                 );
+                continue;
+            }
+            PeerOutcome::Rejected => {
+                stats.dropped_policy.fetch_add(1, Ordering::Relaxed);
+                let counter = match datagram
+                    .feedback
+                    .map(|feedback| feedback.reject(&buffer[..received]))
+                {
+                    Some(Ok(true)) => &stats.reject_submitted,
+                    Some(Err(error)) => {
+                        daer_observe::debug!(daer_observe::EventCode::DatagramFeedbackFailed,flow_id=%datagram.flow_id,%error,"cannot submit datagram rejection");
+                        &stats.reject_failed
+                    }
+                    _ => &stats.reject_suppressed,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            PeerOutcome::Dropped => {
+                service.stats.dropped_policy.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
             PeerOutcome::Failed => {
@@ -526,7 +629,7 @@ pub async fn serve_datagrams(
         let datagrams = Arc::clone(&peer.datagrams);
         let flow_id = peer.flow_id;
         let destination = original_destination;
-        tokio::spawn(async move {
+        workers.spawn(async move {
             if let Err(error) = datagrams.send(&payload).await {
                 daer_observe::warn!(
                     daer_observe::EventCode::DatagramForwardFailed,
@@ -571,12 +674,12 @@ async fn peer_for(
         }
     }
 
-    let neg_key = (address.ip(), original_destination);
-    if negative_refusals
+    let neg_key = (service.router.refusal_epoch(), key);
+    let suppressed = negative_refusals
         .lock()
         .await
-        .is_suppressed(neg_key, Instant::now())
-    {
+        .lookup(neg_key, Instant::now());
+    if let Some(reason) = suppressed {
         daer_observe::trace!(
             daer_observe::EventCode::DatagramRefusalSuppressed,
             flow_id = %flow_id,
@@ -584,7 +687,10 @@ async fn peer_for(
             destination = %original_destination,
             "suppressed repeated datagram refusal"
         );
-        return PeerOutcome::Failed;
+        return match reason {
+            Refusal::Policy => PeerOutcome::Dropped,
+            Refusal::Failure => PeerOutcome::Failed,
+        };
     }
 
     let facts = FlowFacts {
@@ -604,7 +710,7 @@ async fn peer_for(
                 .fetch_add(initial_payload.len() as u64, Ordering::Relaxed);
             let ingress = Arc::clone(&service.ingress);
             let stats = Arc::clone(&service.stats);
-            tokio::spawn(async move {
+            return PeerOutcome::Reply(Box::pin(async move {
                 let Some(reply) = reply_future.await else {
                     return;
                 };
@@ -624,14 +730,31 @@ async fn peer_for(
                         "datagram reply failed"
                     );
                 }
-            });
-            return PeerOutcome::Replied;
+            }));
         }
-        Err(error) => {
+        Ok(action @ (DatagramAction::Drop | DatagramAction::Reject)) => {
             negative_refusals
                 .lock()
                 .await
-                .record(neg_key, error.code, Instant::now());
+                .insert(neg_key, Refusal::Policy, Instant::now());
+            return if matches!(action, DatagramAction::Reject) {
+                PeerOutcome::Rejected
+            } else {
+                PeerOutcome::Dropped
+            };
+        }
+        Err(failure) => {
+            let error = match failure {
+                DatagramFailure::Transient(error) => error,
+                DatagramFailure::Persistent(error) => {
+                    negative_refusals.lock().await.insert(
+                        neg_key,
+                        Refusal::Failure,
+                        Instant::now(),
+                    );
+                    error
+                }
+            };
             daer_observe::warn!(
                 daer_observe::EventCode::DatagramFlowRefused,
                 flow_id = %flow_id,
@@ -751,7 +874,16 @@ async fn peer_for(
         })
         .abort_handle();
 
+        let previous = service
+            .stats
+            .active_sessions
+            .fetch_add(1, Ordering::Relaxed);
+        service
+            .stats
+            .peak_sessions
+            .fetch_max(previous + 1, Ordering::Relaxed);
         let peer = Arc::new(Peer {
+            stats: Arc::clone(&service.stats),
             flow_id,
             datagrams,
             last_seen_ms,

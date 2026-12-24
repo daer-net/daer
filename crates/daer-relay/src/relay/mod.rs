@@ -11,7 +11,7 @@ pub mod datagram;
 pub mod stream;
 
 pub use datagram::{
-    DatagramAction, DatagramLeg, DatagramRouter, DatagramService, DatagramSnapshot, DatagramStats,
-    OpenDatagram, RelayOptions, ReplyFuture, serve_datagrams,
+    DatagramAction, DatagramFailure, DatagramLeg, DatagramRouter, DatagramService,
+    DatagramSnapshot, DatagramStats, OpenDatagram, RelayOptions, ReplyFuture, serve_datagrams,
 };
 pub use stream::{Relayed, splice};

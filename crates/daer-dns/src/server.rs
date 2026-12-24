@@ -65,6 +65,9 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection is not a query stream a client is entitled to hold forever; the bound
 /// keeps one client from pinning a task indefinitely.
 pub const TCP_QUERIES_PER_CONNECTION: usize = 32;
+// Per listener. At capacity the kernel receive queue or accept backlog applies pressure.
+pub(crate) const MAX_WORKERS: usize = 256;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Why the server could not be started.
 #[derive(Debug)]
@@ -134,6 +137,21 @@ pub fn encode_datagram(answer: &Message, limit: usize) -> Option<Vec<u8>> {
     Some(wire::encode(&truncated))
 }
 
+/// Acquires both DNS transports before readiness. Failure releases the first socket.
+///
+/// # Errors
+///
+/// Returns the failed bind, including the address.
+pub async fn bind_listeners(address: SocketAddr) -> Result<(UdpSocket, TcpListener), ServerError> {
+    let socket = UdpSocket::bind(address)
+        .await
+        .map_err(|source| ServerError::Bind { address, source })?;
+    let listener = TcpListener::bind(socket.local_addr().map_err(ServerError::Accept)?)
+        .await
+        .map_err(|source| ServerError::Bind { address, source })?;
+    Ok((socket, listener))
+}
+
 /// Serves UDP queries until `shutdown` resolves.
 ///
 /// # Errors
@@ -166,15 +184,31 @@ pub async fn serve_udp_on(
 ) -> Result<(), ServerError> {
     let socket = Arc::new(socket);
     let mut buffer = vec![0u8; 65_535];
+    let occupancy = resolver.stats().udp_workers.track();
+    let mut workers = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
 
     loop {
+        if occupancy.observe(workers.len()) {
+            daer_observe::warn!(
+                daer_observe::EventCode::DnsWorkersFull,
+                transport = "udp",
+                limit = MAX_WORKERS,
+                "DNS listener paused at capacity"
+            );
+        }
         let (read, peer) = tokio::select! {
             () = &mut shutdown => {
                 daer_observe::info!(daer_observe::EventCode::DnsUdpStopping,"dns udp server stopping");
                 return Ok(());
             }
-            received = socket.recv_from(&mut buffer) => match received {
+            result = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Err(error)) = result {
+                    return Err(ServerError::Accept(io::Error::other(error)));
+                }
+                continue;
+            }
+            received = socket.recv_from(&mut buffer), if workers.len() < MAX_WORKERS => match received {
                 Ok(pair) => pair,
                 Err(error) if is_transient(&error) => {
                     daer_observe::debug!(daer_observe::EventCode::DnsTransientError, transport = "udp", phase = "recv", %error, "transient udp receive error");
@@ -187,7 +221,7 @@ pub async fn serve_udp_on(
         let resolver = Arc::clone(&resolver);
         let socket = Arc::clone(&socket);
         let payload = buffer[..read].to_vec();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             if let Some(bytes) = resolve_datagram(&resolver, &payload, peer).await
                 && let Err(error) = socket.send_to(&bytes, peer).await
             {
@@ -294,14 +328,30 @@ pub async fn serve_tcp_on(
     resolver: Arc<Resolver>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ServerError> {
+    let occupancy = resolver.stats().tcp_workers.track();
+    let mut workers = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     loop {
+        if occupancy.observe(workers.len()) {
+            daer_observe::warn!(
+                daer_observe::EventCode::DnsWorkersFull,
+                transport = "tcp",
+                limit = MAX_WORKERS,
+                "DNS listener paused at capacity"
+            );
+        }
         let (stream, peer) = tokio::select! {
             () = &mut shutdown => {
                 daer_observe::info!(daer_observe::EventCode::DnsTcpStopping,"dns tcp server stopping");
                 return Ok(());
             }
-            accepted = listener.accept() => match accepted {
+            result = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Err(error)) = result {
+                    return Err(ServerError::Accept(io::Error::other(error)));
+                }
+                continue;
+            }
+            accepted = listener.accept(), if workers.len() < MAX_WORKERS => match accepted {
                 Ok(pair) => pair,
                 Err(error) if is_transient(&error) => {
                     daer_observe::debug!(daer_observe::EventCode::DnsTransientError, transport = "tcp", phase = "accept", %error, "transient tcp accept error");
@@ -312,7 +362,7 @@ pub async fn serve_tcp_on(
         };
 
         let resolver = Arc::clone(&resolver);
-        tokio::spawn(async move {
+        workers.spawn(async move {
             if let Err(error) = stream.set_nodelay(true) {
                 daer_observe::debug!(daer_observe::EventCode::DnsTcpConnectionEnded,%error, peer = %peer, "dns tcp connection ended");
                 return;
@@ -342,7 +392,7 @@ where
 {
     for _ in 0..TCP_QUERIES_PER_CONNECTION {
         let mut length = [0u8; 2];
-        match stream.read_exact(&mut length).await {
+        match tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut length)).await? {
             Ok(_) => {}
             // The peer closed cleanly between queries: a normal end.
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -350,7 +400,7 @@ where
         }
         let length = usize::from(u16::from_be_bytes(length));
         let mut body = vec![0u8; length];
-        stream.read_exact(&mut body).await?;
+        tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut body)).await??;
 
         let context = resolver.begin_query(peer);
         let Ok(query) = wire::parse(&body) else {
@@ -408,18 +458,17 @@ where
                 }
             };
 
-        let encoded = wire::encode(&answer);
-        let Ok(length) = u16::try_from(encoded.len()) else {
-            // A reply over 64 KiB cannot be framed; SERVFAIL is the only answer that fits.
-            let fallback = wire::encode(&Message::reply_to(&query, ResponseCode::SERVFAIL));
+        let mut encoded = wire::encode(&answer);
+        if encoded.len() > usize::from(u16::MAX) {
+            encoded = wire::encode(&Message::reply_to(&query, ResponseCode::SERVFAIL));
+        }
+        tokio::time::timeout(IO_TIMEOUT, async {
             stream
-                .write_all(&(fallback.len() as u16).to_be_bytes())
+                .write_all(&(encoded.len() as u16).to_be_bytes())
                 .await?;
-            stream.write_all(&fallback).await?;
-            continue;
-        };
-        stream.write_all(&length.to_be_bytes()).await?;
-        stream.write_all(&encoded).await?;
+            stream.write_all(&encoded).await
+        })
+        .await??;
     }
     Ok(())
 }

@@ -64,7 +64,7 @@ pub use daer_primitives::net::PortRange;
 ///     __u32 daer0_ifindex;
 ///     __u32 daer_netns_id;
 ///     __u8 daer0peer_mac[6];
-///     __u8 padding_after_mac[2];
+///     __u16 feedback_port;
 ///     __u8 use_redirect_peer;
 ///     __u8 has_bpf_get_current_task;
 ///     __u16 datapath_generation;
@@ -81,7 +81,8 @@ pub struct RuntimeParam {
     pub netns_id: u32,
     /// MAC of the device's peer end.
     pub peer_mac: [u8; 6],
-    pub padding_after_mac: [u8; 2],
+    /// Host-order port for UDP header capture. Zero disables capture.
+    pub feedback_port: u16,
     pub use_redirect_peer: bool,
     pub has_bpf_get_current_task: bool,
     pub datapath_generation: u16,
@@ -97,7 +98,7 @@ impl RuntimeParam {
     pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: `RuntimeParam` is `repr(C)` and contains only integers and byte
         // arrays, so every bit pattern is a valid value and the struct has no
-        // padding other than the explicit `padding_after_mac` field.
+        // padding.
         unsafe {
             std::slice::from_raw_parts(
                 std::ptr::from_ref(self).cast::<u8>(),

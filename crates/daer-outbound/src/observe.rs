@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 pub use netune_trace::TraceSink;
-use netune_trace::{DerivedTimings, Event, EventKind, EventLog, TraceCollector, derive};
+use netune_trace::{DerivedTimings, Event, EventKind, RequestTrace, TraceCollector, derive};
 
 /// Where a dial's measurement goes.
 ///
@@ -255,54 +255,23 @@ impl ObservedDialer {
         }
 
         if let (Some(observer), Some(dial)) = (&self.observer, dial) {
-            let log = collector.log();
-            let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            let timings = if log.first_of(EventKind::Dispatch).is_some() {
-                trace_timings(log)
-            } else {
-                // A connector that records nothing (or an empty capacity) still owes the
-                // observer a span; keep the old wall-clock fallback, clearly synthetic.
-                wall_clock_timings(micros)
-            };
-            observer.finished(&dial, Some(&timings));
+            finish_dial(observer.as_ref(), &dial, &collector);
         }
         result
     }
 }
 
-/// Derives timings from the events a dial actually produced.
-///
-/// This is the normal path: the collector's log is the transport's own record, and `derive` is
-/// netune's pure function over it. A phase netune did not record stays
-/// `not_applicable`/`not_estimable` rather than becoming a zero.
-fn trace_timings(log: EventLog) -> DerivedTimings {
-    let trace = netune_trace::RequestTrace::new(
-        netune_trace::TraceMeta::new(
-            netune_trace::TraceId::new("daer-dial"),
-            netune_trace::Direction::Egress,
-        ),
-        "",
-        log,
-    )
-    // A dial has no request wire identity of its own; the default identity and the
-    // current envelope version keep the derivation comparable with netune's.
-    .with_fidelity(netune_trace::Fidelity::l0());
-    derive(&trace)
+fn finish_dial(observer: &dyn DialObserver, dial: &DialId, collector: &TraceCollector) {
+    let trace = RequestTrace::new(collector.meta(), dial.authority.as_ref(), collector.log())
+        .with_fidelity(netune_trace::Fidelity::l0());
+    let timings = trace_timings(&trace);
+    observer.finished(dial, timings.as_ref());
 }
 
-/// A `DerivedTimings` whose TCP phase is the wall-clock span of a whole dial.
-///
-/// Used only when a collector recorded no `Dispatch` event. `DerivedTimings` cannot be built
-/// field-by-field honestly without a log, so a two-event synthetic trace keeps the reported
-/// shape identical to netune's own derivation. The value is explicitly a fallback, not a
-/// measurement of a TCP handshake.
-fn wall_clock_timings(micros: u64) -> DerivedTimings {
-    let mut log = EventLog::with_capacity(4);
-    log.push_at(0, EventKind::Dispatch, 0, 0);
-    log.push_at(0, EventKind::TcpStart, 0, 0);
-    // The derivation reads the log; nanoseconds are what the events carry.
-    log.push_at(micros.saturating_mul(1_000), EventKind::TcpEnd, 0, 0);
-    trace_timings(log)
+/// A bounded log can evict Dispatch. Without that origin there is no dial span.
+fn trace_timings(trace: &RequestTrace) -> Option<DerivedTimings> {
+    trace.log.first_of(EventKind::Dispatch)?;
+    Some(derive(trace))
 }
 
 #[cfg(test)]
@@ -323,23 +292,34 @@ mod tests {
     }
 
     #[test]
-    fn the_wall_clock_timings_carry_the_span_they_were_built_from() {
-        // The fallback number a health check reads: one total, derived through netune's own
-        // function so the type's meaning cannot drift from netune's.
-        let timings = wall_clock_timings(5_000);
-        assert_eq!(timings.tcp_us.value(), Some(5_000));
+    fn an_evicted_dispatch_cannot_turn_elapsed_time_into_a_tcp_measurement() {
+        let collector = TraceCollector::start(1);
+        collector.mark(EventKind::TcpStart, 0, 0);
+        assert!(collector.log().first_of(EventKind::TcpStart).is_some());
+        let observer = Collector::default();
+        let dial = DialId::new(daer_observe::FlowId::new(1), "n1", "example.com:443");
+        finish_dial(&observer, &dial, &collector);
+        let recorded = observer.0.lock().expect("recorded dial");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, dial);
+        assert!(recorded[0].1.is_none());
     }
 
     #[test]
     fn recorded_phases_are_derived_without_inventing_the_absent_ones() {
         // Positive control: the marks that were recorded become measured phases.
-        let mut log = EventLog::with_capacity(8);
+        let mut log = netune_trace::EventLog::with_capacity(8);
         log.push_at(0, EventKind::Dispatch, 0, 0);
         log.push_at(1_000, EventKind::DnsStart, 0, 0);
         log.push_at(3_000, EventKind::DnsEnd, 0, 0);
         log.push_at(3_000, EventKind::TcpStart, 0, 0);
         log.push_at(8_000, EventKind::TcpEnd, 0, 0);
-        let timings = trace_timings(log);
+        let timings = trace_timings(&RequestTrace::new(
+            netune_trace::TraceMeta::egress(),
+            "example.com:443",
+            log,
+        ))
+        .expect("dispatch recorded");
 
         assert_eq!(timings.dns_us.value(), Some(2));
         assert_eq!(timings.tcp_us.value(), Some(5));
@@ -350,20 +330,20 @@ mod tests {
     }
 
     #[test]
-    fn a_dial_reports_exactly_once_even_when_it_fails() {
-        // A health check that learns nothing from a failure cannot say *why* a node is down,
-        // and "it timed out" with no span is the least useful answer there is.
-        let collector = Arc::new(Collector::default());
-        let slot: ObserverSlot = Some(Arc::clone(&collector) as Arc<dyn DialObserver>);
+    fn a_failed_dial_reports_completed_phases_once() {
+        let collector = TraceCollector::start(8);
+        collector.mark(EventKind::DnsStart, 0, 0);
+        collector.mark(EventKind::DnsEnd, 0, 0);
+        collector.mark(EventKind::TcpStart, 0, 0);
+        let observer = Collector::default();
         let dial = DialId::new(daer_observe::FlowId::new(1), "n1", "example.com:443");
-        slot.as_ref()
-            .expect("set")
-            .finished(&dial, Some(&wall_clock_timings(1)));
-
-        let recorded = collector.0.lock().unwrap_or_else(|e| e.into_inner());
+        finish_dial(&observer, &dial, &collector);
+        let recorded = observer.0.lock().expect("recorded dial");
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, dial);
-        assert!(recorded[0].1.is_some());
+        let timings = recorded[0].1.expect("recorded DNS");
+        assert!(timings.dns_us.value().is_some());
+        assert!(timings.tcp_us.value().is_none());
     }
 
     #[test]

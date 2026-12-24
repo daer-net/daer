@@ -32,7 +32,9 @@ daer [OPTIONS] <COMMAND>
 ### 2.1 `run` — run the daemon
 
 Runs the transparent proxy: eBPF datapath, transparent ingress (the local capture/entry side),
-TCP/UDP relay, and the DNS resolver when `dns.bind` or `[dns.fake-ip]` asks for one.
+TCP/UDP relay and DNS resolution. `dns.bind` starts TCP and UDP listeners on port 53.
+`dns.intercept` handles redirected DNS queries in process and can run without a
+listener. Fake-IP requires `dns.bind`.
 
 ```bash
 daer run [OPTIONS]
@@ -42,9 +44,25 @@ daer run [OPTIONS]
 | :--- | :--- | :--- |
 | `-c`, `--config <PATH>` | `/etc/daer/config.toml` | Path to the configuration file. |
 | `--object <PATH>` | `target/ebpf/datapath.bpf.o` | Compiled eBPF datapath object. |
+| `--udp-reject` | `false` | Request ICMP/ICMPv6 port unreachable for eligible protocol denials on UDP/443. Requires the matching eBPF object and `CAP_NET_RAW`. Conflicts with `--no-datapath`. |
 | `--no-datapath` | `false` | Serve without attaching the kernel program; removes the `CAP_BPF`/`CAP_PERFMON`/`CAP_SYS_ADMIN` requirements, but the transparent listener still needs `CAP_NET_ADMIN`. No traffic is redirected, so nothing is proxied. |
 | `--dry-run` | `false` | Report what the daemon would do and **change nothing**: no port bind, no device pair, no private ingress namespace, no sysctl, no policy route, no `bpf()`. Needs no capability. |
 | `--shutdown-timeout <SECONDS>` | `10` | Maximum grace period for live flows after `SIGTERM`/`SIGINT`; the listener stops accepting immediately. `0` exits without draining. The shipped systemd unit passes `5`. |
+
+[Active UDP rejection](../adr/0060-udp-rejection-feedback.md) is a startup option.
+It preserves the routing verdict. Only the first protocol denial can request
+feedback. Explicit blocks, cached denials, unsupported transports and dial failures
+remain silent. Feedback requires a valid, recent header for an unfragmented packet
+with a payload of at least 512 bytes. It targets local and on-link clients.
+See [deployment](../how-to/deployment.md#optional-udp-rejection) for the systemd
+permissions.
+
+`daer status --json` reports `datapath.udp_reject` and the following datagram counters.
+`dropped_policy` includes intentional drops and retries observed by the relay.
+`reject_submitted` counts socket submissions, `reject_suppressed` counts first
+protocol denials without an enabled responder, valid evidence or rate budget,
+and `reject_failed` counts lookup or socket errors. The last three counters
+exclude cache hits. A submission gives no guarantee of delivery.
 
 Reloads on `SIGHUP`, and refreshes `[[rule-set]]` entries on their configured `interval`.
 Under systemd it reports readiness (`READY=1`), reload (`RELOADING=1`) and shutdown (`STOPPING=1`)
@@ -99,6 +117,10 @@ daer route 1.1.1.1
 # Resolve with custom port and detailed rule trace
 daer route google.com:8443 --why
 
+# Compare the same destination over TCP and UDP
+daer route example.com:443 --json
+daer route example.com:443 --udp --json
+
 # Resolve classic 4-tuple flow with a supplied domain
 daer route 192.168.1.10:41234 93.184.216.34:443 --domain example.com
 ```
@@ -110,10 +132,25 @@ daer route 192.168.1.10:41234 93.184.216.34:443 --domain example.com
 | `--source <IP:PORT>` | Client source address (defaults to `127.0.0.1:12345`). |
 | `-c`, `--config <PATH>` | Path to configuration file. |
 | `--domain <NAME>` | The domain fact a `domain(...)` rule would see (auto-inferred if the target is a domain). |
+| `--udp` | Evaluate UDP rules and the selected node's destination policy. The default is TCP. |
+| `--json` | Print the schema 1 decision and predicate trace, even on a negative verdict. |
 | `--why` | Print every rule and predicate evaluation trace, including shadowed rules. |
 
-Exit status: `0` when the flow has a usable outbound, non-zero when it would be dropped
-(`block`, a missing group, or an empty group).
+The JSON field `transport` is `tcp` or `udp`. The `outcome` field explains the exit status.
+
+| Outcome | Meaning | Exit |
+| --- | --- | --- |
+| `forward` | The outbound admits the flow. | 0 |
+| `rule_blocked` | A routing rule or fallback blocks the flow. | 1 |
+| `no_node` | The election has no selectable node. | 1 |
+| `protocol_denied` | The selected protocol declines this UDP destination. | 1 |
+| `udp_unsupported` | The selected node has no datagram connector. | 1 |
+
+For example, a Vision node may report `selected.udp = true` and still return
+`protocol_denied` for UDP/443. See [VLESS flow policy](../how-to/configuration/node-protocols.md).
+The offline decision uses the supplied addresses and domain. It cannot observe live kernel
+facts, payload-dependent DNS interception, or current network reachability. The daemon's
+live election may also differ from the offline selection.
 
 ### 2.4 `probe` — active online network diagnostics
 

@@ -767,7 +767,7 @@ async fn probe_one(
             return report;
         }
     };
-    let probe_authority = format!("{}:{}", check_url.host(), check_url.port());
+    let probe_authority = check_url.authority();
 
     let detoured = node.detour.is_some();
     if detoured && pool.is_none() {
@@ -922,7 +922,7 @@ async fn probe_one(
     };
 
     let handshake_start = Instant::now();
-    let stream = match tokio::time::timeout(options.timeout, dialer.connect(&probe_authority)).await
+    let stream = match tokio::time::timeout(options.timeout, dialer.connect(probe_authority)).await
     {
         Ok(Ok(stream)) => stream,
         Ok(Err(first_error)) => {
@@ -932,7 +932,7 @@ async fn probe_one(
             // The retry does not blur a bad credential: a REALITY `pbk` mismatch forwards the
             // flow and fails with `the peer is not the REALITY node` on every attempt.
             tokio::time::sleep(Duration::from_millis(300)).await;
-            match tokio::time::timeout(options.timeout, dialer.connect(&probe_authority)).await {
+            match tokio::time::timeout(options.timeout, dialer.connect(probe_authority)).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(_)) => {
                     report

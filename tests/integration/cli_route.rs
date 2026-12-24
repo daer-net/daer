@@ -571,3 +571,107 @@ default = "proxy"
     let stderr = String::from_utf8(bad.stderr).unwrap();
     assert!(stderr.contains("proxy"), "{stderr}");
 }
+
+#[test]
+fn udp_route_reports_admission_after_l4_matching_and_preserves_tcp_default() {
+    let tmp = TempDir::new("udp-admission");
+    let path = tmp.path().join("config.toml");
+    let config = r#"
+[[node]]
+name = "vision"
+type = "vless"
+server = "127.0.0.1"
+port = 8443
+uuid = "df4af3d0-030e-4062-baa6-eb9dd45298ef"
+flow = "xtls-rprx-vision"
+[node.security]
+type = "tls"
+sni = "example.com"
+
+[[node]]
+name = "web"
+type = "http"
+server = "127.0.0.1"
+port = 8080
+
+[[election]]
+name = "proxy"
+type = "manual"
+node = "vision"
+
+[[election]]
+name = "stream"
+type = "manual"
+node = "web"
+
+[routing]
+default = "direct"
+[[routing.rule]]
+name = "block"
+match = "dport(9000)"
+action = "block"
+[[routing.rule]]
+name = "tcp-only"
+match = "dport(9001)"
+action = "stream"
+[[routing.rule]]
+name = "udp"
+match = "l4proto(udp)"
+action = "proxy"
+"#;
+    fs::write(&path, config).unwrap();
+    let query = |target: &str, udp: bool, expected: &str| {
+        let mut command = daer_cmd();
+        command
+            .args(["route", "--json", "-c"])
+            .arg(&path)
+            .arg(target);
+        if udp {
+            command.arg("--udp");
+        }
+        let out = command.output().unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(value["transport"], if udp { "udp" } else { "tcp" });
+        assert_eq!(value["outcome"], expected, "{value}");
+        assert_eq!(out.status.success(), expected == "forward");
+        assert_eq!(value["actionable"], out.status.success());
+        value
+    };
+    // Falsifier: a TCP trace or an implicit global UDP/443 block would disagree here.
+    let tcp = query("192.0.2.1:443", false, "forward");
+    assert_eq!(tcp["outbound"]["kind"], "direct");
+    assert_eq!(tcp["trace"][2]["fired"], false);
+    let denied = query("192.0.2.1:443", true, "protocol_denied");
+    assert_eq!(denied["rule"]["name"], "udp");
+    assert_eq!(denied["trace"][2]["fired"], true);
+    assert_eq!(denied["selected"]["node"], "vision");
+    assert_eq!(denied["selected"]["udp"], true);
+    query("192.0.2.1:8443", true, "forward");
+    query("192.0.2.1:9000", true, "rule_blocked");
+    query("192.0.2.1:9001", true, "udp_unsupported");
+    query("192.0.2.1:9001", false, "forward");
+
+    let human = daer_cmd()
+        .args(["route", "--udp", "--why", "192.0.2.1:443", "-c"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!human.status.success());
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        stdout.contains("protocol policy denies UDP/443"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("df4af3d0"));
+
+    fs::write(
+        &path,
+        config.replace("xtls-rprx-vision", "xtls-rprx-vision-udp443"),
+    )
+    .unwrap();
+    query("192.0.2.1:443", true, "forward");
+    fs::write(&path, config.replace("flow = \"xtls-rprx-vision\"", "")).unwrap();
+    let classic = query("192.0.2.1:443", true, "forward");
+    assert_eq!(classic["selected"]["udp"], true);
+}

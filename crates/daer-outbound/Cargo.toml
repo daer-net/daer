@@ -14,6 +14,7 @@ daer-config.workspace = true
 daer-observe.workspace = true
 daer-proxy-protocols.workspace = true
 fastrand.workspace = true
+http.workspace = true
 netune.workspace = true
 netune-trace.workspace = true
 regex.workspace = true

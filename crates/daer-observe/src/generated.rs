@@ -173,6 +173,10 @@ pub enum EventCode {
     DatagramReaped,
     /// `flow.datagram_ingress_failed` — ingress datagram failed; continuing
     DatagramIngressFailed,
+    /// `flow.datagram_policy_drop` — datagram dropped by policy
+    DatagramPolicyDrop,
+    /// `flow.datagram_feedback_failed` — cannot submit datagram rejection
+    DatagramFeedbackFailed,
     /// `flow.datagram_rejected` — dropped a datagram that was not redirected
     DatagramRejected,
     /// `flow.datagram_refusal_suppressed` — suppressed repeated datagram refusal
@@ -291,6 +295,18 @@ pub enum EventCode {
     ElectionSocketFailed,
     /// `election.node_cooldown` — node entered passive cooldown after consecutive dial failures
     ElectionNodeCooldown,
+    /// `flow.capacity_reached` — TCP admission limit reached
+    FlowCapacityReached,
+    /// `flow.datagram_workers_full` — datagram worker limit reached
+    DatagramWorkersFull,
+    /// `dns.workers_full` — DNS listener paused at capacity
+    DnsWorkersFull,
+    /// `daemon.local_rpc_timeout` — local request timed out
+    LocalRpcTimeout,
+    /// `daemon.local_rpc_failed` — local socket service failed
+    LocalRpcFailed,
+    /// `flow.hysteria_reply_queue_full` — Hysteria 2 UDP reply queue full
+    HysteriaReplyQueueFull,
 }
 
 impl EventCode {
@@ -379,6 +395,8 @@ impl EventCode {
         Self::DatagramTableFull,
         Self::DatagramReaped,
         Self::DatagramIngressFailed,
+        Self::DatagramPolicyDrop,
+        Self::DatagramFeedbackFailed,
         Self::DatagramRejected,
         Self::DatagramRefusalSuppressed,
         Self::DatagramForwardFailed,
@@ -438,6 +456,12 @@ impl EventCode {
         Self::ElectionOverridePruned,
         Self::ElectionSocketFailed,
         Self::ElectionNodeCooldown,
+        Self::FlowCapacityReached,
+        Self::DatagramWorkersFull,
+        Self::DnsWorkersFull,
+        Self::LocalRpcTimeout,
+        Self::LocalRpcFailed,
+        Self::HysteriaReplyQueueFull,
     ];
 
     /// The stable dotted code.
@@ -527,6 +551,8 @@ impl EventCode {
             Self::DatagramTableFull => "flow.datagram_table_full",
             Self::DatagramReaped => "flow.datagram_reaped",
             Self::DatagramIngressFailed => "flow.datagram_ingress_failed",
+            Self::DatagramPolicyDrop => "flow.datagram_policy_drop",
+            Self::DatagramFeedbackFailed => "flow.datagram_feedback_failed",
             Self::DatagramRejected => "flow.datagram_rejected",
             Self::DatagramRefusalSuppressed => "flow.datagram_refusal_suppressed",
             Self::DatagramForwardFailed => "flow.datagram_forward_failed",
@@ -586,6 +612,12 @@ impl EventCode {
             Self::ElectionOverridePruned => "election.override_pruned",
             Self::ElectionSocketFailed => "election.socket_failed",
             Self::ElectionNodeCooldown => "election.node_cooldown",
+            Self::FlowCapacityReached => "flow.capacity_reached",
+            Self::DatagramWorkersFull => "flow.datagram_workers_full",
+            Self::DnsWorkersFull => "dns.workers_full",
+            Self::LocalRpcTimeout => "daemon.local_rpc_timeout",
+            Self::LocalRpcFailed => "daemon.local_rpc_failed",
+            Self::HysteriaReplyQueueFull => "flow.hysteria_reply_queue_full",
         }
     }
 
@@ -676,6 +708,8 @@ impl EventCode {
             Self::DatagramTableFull => Severity::Warn,
             Self::DatagramReaped => Severity::Debug,
             Self::DatagramIngressFailed => Severity::Trace,
+            Self::DatagramPolicyDrop => Severity::Debug,
+            Self::DatagramFeedbackFailed => Severity::Debug,
             Self::DatagramRejected => Severity::Debug,
             Self::DatagramRefusalSuppressed => Severity::Trace,
             Self::DatagramForwardFailed => Severity::Warn,
@@ -735,6 +769,12 @@ impl EventCode {
             Self::ElectionOverridePruned => Severity::Warn,
             Self::ElectionSocketFailed => Severity::Warn,
             Self::ElectionNodeCooldown => Severity::Warn,
+            Self::FlowCapacityReached => Severity::Warn,
+            Self::DatagramWorkersFull => Severity::Warn,
+            Self::DnsWorkersFull => Severity::Warn,
+            Self::LocalRpcTimeout => Severity::Warn,
+            Self::LocalRpcFailed => Severity::Warn,
+            Self::HysteriaReplyQueueFull => Severity::Warn,
         }
     }
 
@@ -825,6 +865,8 @@ impl EventCode {
             Self::DatagramTableFull => "datagram dropped: session table full",
             Self::DatagramReaped => "reaped idle datagram sessions",
             Self::DatagramIngressFailed => "ingress datagram failed; continuing",
+            Self::DatagramPolicyDrop => "datagram dropped by policy",
+            Self::DatagramFeedbackFailed => "cannot submit datagram rejection",
             Self::DatagramRejected => "dropped a datagram that was not redirected",
             Self::DatagramRefusalSuppressed => "suppressed repeated datagram refusal",
             Self::DatagramForwardFailed => "datagram forward failed",
@@ -884,6 +926,12 @@ impl EventCode {
             Self::ElectionOverridePruned => "election override no longer names a valid candidate",
             Self::ElectionSocketFailed => "could not bind the runtime election admin socket",
             Self::ElectionNodeCooldown => "node entered passive cooldown after consecutive dial failures",
+            Self::FlowCapacityReached => "TCP admission limit reached",
+            Self::DatagramWorkersFull => "datagram worker limit reached",
+            Self::DnsWorkersFull => "DNS listener paused at capacity",
+            Self::LocalRpcTimeout => "local request timed out",
+            Self::LocalRpcFailed => "local socket service failed",
+            Self::HysteriaReplyQueueFull => "Hysteria 2 UDP reply queue full",
         }
     }
 
@@ -974,6 +1022,8 @@ impl EventCode {
             Self::DatagramTableFull => Some("Concurrent UDP sessions reached max_sessions; check for idle session pressure or UDP floods."),
             Self::DatagramReaped => None,
             Self::DatagramIngressFailed => None,
+            Self::DatagramPolicyDrop => None,
+            Self::DatagramFeedbackFailed => None,
             Self::DatagramRejected => None,
             Self::DatagramRefusalSuppressed => None,
             Self::DatagramForwardFailed => Some("The upstream leg failed; check the node and the UDP transport."),
@@ -1033,6 +1083,12 @@ impl EventCode {
             Self::ElectionOverridePruned => Some("Run `daer status --elections`; the election now follows its configured rule."),
             Self::ElectionSocketFailed => Some("Check that /run/daer is writable and that the daemon user owns it; daer elect and the live status views need this socket."),
             Self::ElectionNodeCooldown => Some("The node failed consecutive live flow dials and is temporarily deprioritized; verify connectivity to the node or wait for active probes to recover it."),
+            Self::FlowCapacityReached => Some("Check live TCP flows and peak concurrency before changing capacity."),
+            Self::DatagramWorkersFull => Some("Check pending UDP sends and local replies separately from the session table."),
+            Self::DnsWorkersFull => Some("Check DNS worker occupancy, upstream latency and idle TCP clients. This counts pauses, not dropped queries."),
+            Self::LocalRpcTimeout => Some("Check for local clients that do not send a complete request or consume a response."),
+            Self::LocalRpcFailed => Some("Check local socket permissions, descriptor use and request task failures."),
+            Self::HysteriaReplyQueueFull => Some("Check whether the local client is draining UDP replies and inspect the relay load."),
         }
     }
 
@@ -1123,6 +1179,8 @@ impl EventCode {
             Self::DatagramTableFull => Some("flow.datagram_table_full"),
             Self::DatagramReaped => None,
             Self::DatagramIngressFailed => None,
+            Self::DatagramPolicyDrop => None,
+            Self::DatagramFeedbackFailed => None,
             Self::DatagramRejected => None,
             Self::DatagramRefusalSuppressed => None,
             Self::DatagramForwardFailed => Some("flow.datagram_forward_failed"),
@@ -1182,6 +1240,12 @@ impl EventCode {
             Self::ElectionOverridePruned => Some("election.override_pruned"),
             Self::ElectionSocketFailed => Some("election.socket_failed"),
             Self::ElectionNodeCooldown => Some("election.node_cooldown"),
+            Self::FlowCapacityReached => Some("flow.capacity_reached"),
+            Self::DatagramWorkersFull => Some("flow.datagram_workers_full"),
+            Self::DnsWorkersFull => Some("dns.workers_full"),
+            Self::LocalRpcTimeout => Some("daemon.local_rpc_timeout"),
+            Self::LocalRpcFailed => Some("daemon.local_rpc_failed"),
+            Self::HysteriaReplyQueueFull => Some("flow.hysteria_reply_queue_full"),
         }
     }
 
@@ -1272,6 +1336,8 @@ impl EventCode {
             Self::DatagramTableFull => Some("flow.datagram_table_full"),
             Self::DatagramReaped => None,
             Self::DatagramIngressFailed => None,
+            Self::DatagramPolicyDrop => None,
+            Self::DatagramFeedbackFailed => None,
             Self::DatagramRejected => None,
             Self::DatagramRefusalSuppressed => None,
             Self::DatagramForwardFailed => Some("flow.datagram_forward_failed"),
@@ -1331,6 +1397,12 @@ impl EventCode {
             Self::ElectionOverridePruned => Some("election.override_pruned"),
             Self::ElectionSocketFailed => Some("election.socket_failed"),
             Self::ElectionNodeCooldown => Some("election.node_cooldown"),
+            Self::FlowCapacityReached => Some("flow.capacity_reached"),
+            Self::DatagramWorkersFull => Some("flow.datagram_workers_full"),
+            Self::DnsWorkersFull => Some("dns.workers_full"),
+            Self::LocalRpcTimeout => Some("daemon.local_rpc_timeout"),
+            Self::LocalRpcFailed => Some("daemon.local_rpc_failed"),
+            Self::HysteriaReplyQueueFull => Some("flow.hysteria_reply_queue_full"),
         }
     }
 
@@ -1368,7 +1440,7 @@ impl EventCode {
             Self::DryRunKernelEquivalent => &["generation"],
             Self::DryRunKernelDeferral => &["generation", "reasons"],
             Self::DryRunKernelPartitioned => &["generation", "reasons"],
-            Self::DryRunListen => &["so_mark", "control_plane_pid"],
+            Self::DryRunListen => &["udp_reject", "so_mark", "control_plane_pid"],
             Self::DryRunInterfaces => &["lan", "wan"],
             Self::DryRunHostSysctlMissing => &["error"],
             Self::DryRunNoDatapath => &[],
@@ -1421,6 +1493,8 @@ impl EventCode {
             Self::DatagramTableFull => &["flow_id", "source", "destination", "max_sessions"],
             Self::DatagramReaped => &["reaped"],
             Self::DatagramIngressFailed => &["error"],
+            Self::DatagramPolicyDrop => &["flow_id", "generation", "source", "destination", "reason"],
+            Self::DatagramFeedbackFailed => &["flow_id", "error"],
             Self::DatagramRejected => &["reject"],
             Self::DatagramRefusalSuppressed => &["flow_id", "source", "destination"],
             Self::DatagramForwardFailed => &["flow_id", "destination", "error"],
@@ -1480,6 +1554,12 @@ impl EventCode {
             Self::ElectionOverridePruned => &["election", "node"],
             Self::ElectionSocketFailed => &["path", "error"],
             Self::ElectionNodeCooldown => &["election", "node", "consecutive_failures", "cooldown_ms", "error_code"],
+            Self::FlowCapacityReached => &["flow_id", "limit"],
+            Self::DatagramWorkersFull => &["flow_id", "limit"],
+            Self::DnsWorkersFull => &["transport", "limit"],
+            Self::LocalRpcTimeout => &["endpoint"],
+            Self::LocalRpcFailed => &["endpoint", "error"],
+            Self::HysteriaReplyQueueFull => &["session_id", "limit"],
         }
     }
 }
@@ -1529,7 +1609,7 @@ pub const SPECS: &[EventSpec] = &[
     EventSpec { code: EventCode::DryRunKernelEquivalent, name: "DryRunKernelEquivalent", level: EventCode::DryRunKernelEquivalent.level(), message: EventCode::DryRunKernelEquivalent.message(), fields: &["generation"], counter: EventCode::DryRunKernelEquivalent.counter(), rate: EventCode::DryRunKernelEquivalent.rate_limit(), remediation: EventCode::DryRunKernelEquivalent.remediation() },
     EventSpec { code: EventCode::DryRunKernelDeferral, name: "DryRunKernelDeferral", level: EventCode::DryRunKernelDeferral.level(), message: EventCode::DryRunKernelDeferral.message(), fields: &["generation", "reasons"], counter: EventCode::DryRunKernelDeferral.counter(), rate: EventCode::DryRunKernelDeferral.rate_limit(), remediation: EventCode::DryRunKernelDeferral.remediation() },
     EventSpec { code: EventCode::DryRunKernelPartitioned, name: "DryRunKernelPartitioned", level: EventCode::DryRunKernelPartitioned.level(), message: EventCode::DryRunKernelPartitioned.message(), fields: &["generation", "reasons"], counter: EventCode::DryRunKernelPartitioned.counter(), rate: EventCode::DryRunKernelPartitioned.rate_limit(), remediation: EventCode::DryRunKernelPartitioned.remediation() },
-    EventSpec { code: EventCode::DryRunListen, name: "DryRunListen", level: EventCode::DryRunListen.level(), message: EventCode::DryRunListen.message(), fields: &["so_mark", "control_plane_pid"], counter: EventCode::DryRunListen.counter(), rate: EventCode::DryRunListen.rate_limit(), remediation: EventCode::DryRunListen.remediation() },
+    EventSpec { code: EventCode::DryRunListen, name: "DryRunListen", level: EventCode::DryRunListen.level(), message: EventCode::DryRunListen.message(), fields: &["udp_reject", "so_mark", "control_plane_pid"], counter: EventCode::DryRunListen.counter(), rate: EventCode::DryRunListen.rate_limit(), remediation: EventCode::DryRunListen.remediation() },
     EventSpec { code: EventCode::DryRunInterfaces, name: "DryRunInterfaces", level: EventCode::DryRunInterfaces.level(), message: EventCode::DryRunInterfaces.message(), fields: &["lan", "wan"], counter: EventCode::DryRunInterfaces.counter(), rate: EventCode::DryRunInterfaces.rate_limit(), remediation: EventCode::DryRunInterfaces.remediation() },
     EventSpec { code: EventCode::DryRunHostSysctlMissing, name: "DryRunHostSysctlMissing", level: EventCode::DryRunHostSysctlMissing.level(), message: EventCode::DryRunHostSysctlMissing.message(), fields: &["error"], counter: EventCode::DryRunHostSysctlMissing.counter(), rate: EventCode::DryRunHostSysctlMissing.rate_limit(), remediation: EventCode::DryRunHostSysctlMissing.remediation() },
     EventSpec { code: EventCode::DryRunNoDatapath, name: "DryRunNoDatapath", level: EventCode::DryRunNoDatapath.level(), message: EventCode::DryRunNoDatapath.message(), fields: &[], counter: EventCode::DryRunNoDatapath.counter(), rate: EventCode::DryRunNoDatapath.rate_limit(), remediation: EventCode::DryRunNoDatapath.remediation() },
@@ -1582,6 +1662,8 @@ pub const SPECS: &[EventSpec] = &[
     EventSpec { code: EventCode::DatagramTableFull, name: "DatagramTableFull", level: EventCode::DatagramTableFull.level(), message: EventCode::DatagramTableFull.message(), fields: &["flow_id", "source", "destination", "max_sessions"], counter: EventCode::DatagramTableFull.counter(), rate: EventCode::DatagramTableFull.rate_limit(), remediation: EventCode::DatagramTableFull.remediation() },
     EventSpec { code: EventCode::DatagramReaped, name: "DatagramReaped", level: EventCode::DatagramReaped.level(), message: EventCode::DatagramReaped.message(), fields: &["reaped"], counter: EventCode::DatagramReaped.counter(), rate: EventCode::DatagramReaped.rate_limit(), remediation: EventCode::DatagramReaped.remediation() },
     EventSpec { code: EventCode::DatagramIngressFailed, name: "DatagramIngressFailed", level: EventCode::DatagramIngressFailed.level(), message: EventCode::DatagramIngressFailed.message(), fields: &["error"], counter: EventCode::DatagramIngressFailed.counter(), rate: EventCode::DatagramIngressFailed.rate_limit(), remediation: EventCode::DatagramIngressFailed.remediation() },
+    EventSpec { code: EventCode::DatagramPolicyDrop, name: "DatagramPolicyDrop", level: EventCode::DatagramPolicyDrop.level(), message: EventCode::DatagramPolicyDrop.message(), fields: &["flow_id", "generation", "source", "destination", "reason"], counter: EventCode::DatagramPolicyDrop.counter(), rate: EventCode::DatagramPolicyDrop.rate_limit(), remediation: EventCode::DatagramPolicyDrop.remediation() },
+    EventSpec { code: EventCode::DatagramFeedbackFailed, name: "DatagramFeedbackFailed", level: EventCode::DatagramFeedbackFailed.level(), message: EventCode::DatagramFeedbackFailed.message(), fields: &["flow_id", "error"], counter: EventCode::DatagramFeedbackFailed.counter(), rate: EventCode::DatagramFeedbackFailed.rate_limit(), remediation: EventCode::DatagramFeedbackFailed.remediation() },
     EventSpec { code: EventCode::DatagramRejected, name: "DatagramRejected", level: EventCode::DatagramRejected.level(), message: EventCode::DatagramRejected.message(), fields: &["reject"], counter: EventCode::DatagramRejected.counter(), rate: EventCode::DatagramRejected.rate_limit(), remediation: EventCode::DatagramRejected.remediation() },
     EventSpec { code: EventCode::DatagramRefusalSuppressed, name: "DatagramRefusalSuppressed", level: EventCode::DatagramRefusalSuppressed.level(), message: EventCode::DatagramRefusalSuppressed.message(), fields: &["flow_id", "source", "destination"], counter: EventCode::DatagramRefusalSuppressed.counter(), rate: EventCode::DatagramRefusalSuppressed.rate_limit(), remediation: EventCode::DatagramRefusalSuppressed.remediation() },
     EventSpec { code: EventCode::DatagramForwardFailed, name: "DatagramForwardFailed", level: EventCode::DatagramForwardFailed.level(), message: EventCode::DatagramForwardFailed.message(), fields: &["flow_id", "destination", "error"], counter: EventCode::DatagramForwardFailed.counter(), rate: EventCode::DatagramForwardFailed.rate_limit(), remediation: EventCode::DatagramForwardFailed.remediation() },
@@ -1641,5 +1723,11 @@ pub const SPECS: &[EventSpec] = &[
     EventSpec { code: EventCode::ElectionOverridePruned, name: "ElectionOverridePruned", level: EventCode::ElectionOverridePruned.level(), message: EventCode::ElectionOverridePruned.message(), fields: &["election", "node"], counter: EventCode::ElectionOverridePruned.counter(), rate: EventCode::ElectionOverridePruned.rate_limit(), remediation: EventCode::ElectionOverridePruned.remediation() },
     EventSpec { code: EventCode::ElectionSocketFailed, name: "ElectionSocketFailed", level: EventCode::ElectionSocketFailed.level(), message: EventCode::ElectionSocketFailed.message(), fields: &["path", "error"], counter: EventCode::ElectionSocketFailed.counter(), rate: EventCode::ElectionSocketFailed.rate_limit(), remediation: EventCode::ElectionSocketFailed.remediation() },
     EventSpec { code: EventCode::ElectionNodeCooldown, name: "ElectionNodeCooldown", level: EventCode::ElectionNodeCooldown.level(), message: EventCode::ElectionNodeCooldown.message(), fields: &["election", "node", "consecutive_failures", "cooldown_ms", "error_code"], counter: EventCode::ElectionNodeCooldown.counter(), rate: EventCode::ElectionNodeCooldown.rate_limit(), remediation: EventCode::ElectionNodeCooldown.remediation() },
+    EventSpec { code: EventCode::FlowCapacityReached, name: "FlowCapacityReached", level: EventCode::FlowCapacityReached.level(), message: EventCode::FlowCapacityReached.message(), fields: &["flow_id", "limit"], counter: EventCode::FlowCapacityReached.counter(), rate: EventCode::FlowCapacityReached.rate_limit(), remediation: EventCode::FlowCapacityReached.remediation() },
+    EventSpec { code: EventCode::DatagramWorkersFull, name: "DatagramWorkersFull", level: EventCode::DatagramWorkersFull.level(), message: EventCode::DatagramWorkersFull.message(), fields: &["flow_id", "limit"], counter: EventCode::DatagramWorkersFull.counter(), rate: EventCode::DatagramWorkersFull.rate_limit(), remediation: EventCode::DatagramWorkersFull.remediation() },
+    EventSpec { code: EventCode::DnsWorkersFull, name: "DnsWorkersFull", level: EventCode::DnsWorkersFull.level(), message: EventCode::DnsWorkersFull.message(), fields: &["transport", "limit"], counter: EventCode::DnsWorkersFull.counter(), rate: EventCode::DnsWorkersFull.rate_limit(), remediation: EventCode::DnsWorkersFull.remediation() },
+    EventSpec { code: EventCode::LocalRpcTimeout, name: "LocalRpcTimeout", level: EventCode::LocalRpcTimeout.level(), message: EventCode::LocalRpcTimeout.message(), fields: &["endpoint"], counter: EventCode::LocalRpcTimeout.counter(), rate: EventCode::LocalRpcTimeout.rate_limit(), remediation: EventCode::LocalRpcTimeout.remediation() },
+    EventSpec { code: EventCode::LocalRpcFailed, name: "LocalRpcFailed", level: EventCode::LocalRpcFailed.level(), message: EventCode::LocalRpcFailed.message(), fields: &["endpoint", "error"], counter: EventCode::LocalRpcFailed.counter(), rate: EventCode::LocalRpcFailed.rate_limit(), remediation: EventCode::LocalRpcFailed.remediation() },
+    EventSpec { code: EventCode::HysteriaReplyQueueFull, name: "HysteriaReplyQueueFull", level: EventCode::HysteriaReplyQueueFull.level(), message: EventCode::HysteriaReplyQueueFull.message(), fields: &["session_id", "limit"], counter: EventCode::HysteriaReplyQueueFull.counter(), rate: EventCode::HysteriaReplyQueueFull.rate_limit(), remediation: EventCode::HysteriaReplyQueueFull.remediation() },
 ];
 

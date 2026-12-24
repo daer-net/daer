@@ -48,6 +48,11 @@ We adopt a clean, non-compromising CLI architecture:
 - Offline, non-privileged, deterministic evaluation using the exact compiled generation.
 - Historical `daer explain` is cleanly removed, returning a direct suggestion to use `daer route`.
 
+The default remains TCP. With `--udp`, evaluate UDP predicates and run the selected
+node's admission check from [ADR-0059](0059-datagram-admission.md). The trace, node
+identity, destination outcome and exit status refer to one offline decision. The CLI
+does not dial the destination, simulate DNS interception or invent missing kernel facts.
+
 ### 2. Introduce `daer probe` for active network diagnostics
 `daer probe` provides tiered, phased diagnostic probes:
 - `daer probe node <NAME>`:

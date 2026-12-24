@@ -103,7 +103,7 @@ difference decides how both projects evolve.
      *outside* that policy stack. Phases 3 and 4 use netune through
      `daer-outbound`.
 4. **The upstream dependency is locked.** `Cargo.toml` specifies the exact
-   release tag (`tag = "v0.1.1"`), and `Cargo.lock` records the exact Git commit SHA.
+   release tag (`tag = "v0.2.1"`), and `Cargo.lock` records the exact Git commit SHA.
    CI verifies the lock file using `--locked`. Local co-development may point the
    same package names at a sibling working tree with a `[patch]`; that override is
    development scaffolding and must not decide the released combination.

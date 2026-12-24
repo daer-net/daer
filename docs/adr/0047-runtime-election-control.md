@@ -49,7 +49,9 @@ the current generation; unknown names are rejected, not interpreted.
 
 `DAER_ADMIN_GROUP` names an existing group for **opt-in** delegation. When it is absent the
 socket stays `0600 root:root`, so runtime election control is root-only by default. When it is
-set, the socket becomes `0660` and is chowned to that group; the unit must also carry the group
+set, the daemon assigns that group to `/run/daer` (search only, `0710`) and
+`admin.sock` (`0660`). Snapshot replacement preserves the directory mode.
+For this to work, the unit must also carry the group
 as a supplementary group (`SupplementaryGroups=`) so the daemon can chown it without adding
 `CAP_CHOWN` to the bounding set. There is no world-writable mode. If the group does not exist,
 the socket remains root-only and the CLI reports the permission error rather than silently

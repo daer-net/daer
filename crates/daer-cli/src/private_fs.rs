@@ -13,7 +13,7 @@
 
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 /// Creates `path` if needed and makes it private (`0700`).
@@ -42,7 +42,7 @@ pub(crate) fn open_private(path: &Path, truncate: bool) -> io::Result<File> {
         options.append(true);
     }
     let file = options.open(path)?;
-    std::fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -75,25 +75,103 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        ensure_dir(parent)?;
+        // Existing parents may grant the admin group search access (ADR-0047).
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
     }
-    let temporary = path.with_extension(format!(
-        "{}tmp.{}",
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map_or_else(String::new, |extension| format!("{extension}.")),
-        std::process::id()
-    ));
-    let result = write_private(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let temporary = path.with_extension(format!("tmp.{}.{timestamp}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temporary, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     result
 }
 
+/// Retain two bounded generations of structured events in the runtime tmpfs.
+/// The tracing layer writes one formatted record under the writer mutex.
+pub(crate) struct EventLog {
+    path: std::path::PathBuf,
+    file: File,
+    remaining: usize,
+    limit: usize,
+}
+
+impl EventLog {
+    pub(crate) fn create(path: &Path, limit: usize) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            file: open_private(path, true)?,
+            remaining: limit,
+            limit,
+        })
+    }
+}
+
+impl io::Write for EventLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "event exceeds log limit",
+            ));
+        }
+        if bytes.len() > self.remaining {
+            let next = self.path.with_extension("next");
+            let file = open_private(&next, true)?;
+            std::fs::rename(&self.path, self.path.with_extension("previous.jsonl"))?;
+            std::fs::rename(next, &self.path)?;
+            self.file = file;
+            self.remaining = self.limit;
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_rotation_retains_only_two_private_generations() {
+        let directory = std::env::temp_dir().join(format!("daer-log-{}", std::process::id()));
+        ensure_dir(&directory).expect("directory");
+        let path = directory.join("events.jsonl");
+        let mut log = EventLog::create(&path, 4).expect("log");
+        for value in [b"1\n", b"2\n", b"3\n", b"4\n", b"5\n"] {
+            log.write_all(value).expect("record");
+        }
+        assert!(log.write_all(b"oversize").is_err());
+        assert_eq!(std::fs::read(&path).expect("current"), b"5\n");
+        let previous = directory.join("events.previous.jsonl");
+        assert_eq!(std::fs::read(&previous).expect("previous"), b"3\n4\n");
+        for file in [path, previous] {
+            assert_eq!(
+                std::fs::metadata(file).expect("mode").permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    }
 
     #[test]
     fn a_private_file_and_its_directory_are_not_group_or_world_accessible() {

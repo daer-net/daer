@@ -85,3 +85,7 @@ _Static_assert(__builtin_offsetof(struct tuples_key, dip) == 16, "struct tuples_
 _Static_assert(__builtin_offsetof(struct tuples_key, sport) == 32, "struct tuples_key.sport: offset");
 _Static_assert(__builtin_offsetof(struct tuples_key, dport) == 34, "struct tuples_key.dport: offset");
 _Static_assert(__builtin_offsetof(struct tuples_key, l4proto) == 36, "struct tuples_key.l4proto: offset");
+_Static_assert(sizeof(struct udp_quote) == 56, "struct udp_quote: size");
+_Static_assert(_Alignof(struct udp_quote) == 8, "struct udp_quote: align");
+_Static_assert(__builtin_offsetof(struct udp_quote, headers) == 0, "struct udp_quote.headers: offset");
+_Static_assert(__builtin_offsetof(struct udp_quote, received_ns) == 48, "struct udp_quote.received_ns: offset");

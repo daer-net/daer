@@ -64,10 +64,8 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
         check_sources(root, &catalog)?;
         println!("event catalog is current");
     } else {
-        std::fs::write(root.join(RUST_OUT), rust)
-            .map_err(|error| format!("cannot write {RUST_OUT}: {error}"))?;
-        std::fs::write(root.join(DOCS_OUT), docs)
-            .map_err(|error| format!("cannot write {DOCS_OUT}: {error}"))?;
+        crate::write_generated(&root.join(RUST_OUT), &rust)?;
+        crate::write_generated(&root.join(DOCS_OUT), &docs)?;
         println!("wrote {RUST_OUT} and {DOCS_OUT}");
     }
     Ok(())

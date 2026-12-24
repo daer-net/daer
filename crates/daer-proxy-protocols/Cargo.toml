@@ -38,7 +38,7 @@ netune-ws.workspace = true
 netune-quic.workspace = true
 netune-http3.workspace = true
 tokio.workspace = true
-http = "1"
+http.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 ml-kem.workspace = true
 rand_core.workspace = true

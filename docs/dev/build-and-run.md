@@ -15,7 +15,7 @@ systemd unit, which this page deliberately does not repeat.
 | :--- | :--- |
 | Rust 1.95+ (edition 2024) | the workspace's MSRV, enforced by `rust-version` |
 | Linux 6.6+ | TCX (`BPF_TCX_INGRESS`/`BPF_TCX_EGRESS`), `bpf_loop`, and the cgroup hooks the datapath uses |
-| `clang` | compiles `ebpf/kern` — there is no prebuilt object in the repository |
+| `clang` | compiles `ebpf/kern` with `-mcpu=v3` for atomic fetch-and-add, including on Clang 15 |
 | `bpftool` | dumps the per-kernel `vmlinux.h` the datapath includes |
 | cgroup v2 | the six `pname` hooks attach to the unified hierarchy at daemon startup |
 | `CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON` + `CAP_SYS_ADMIN` | only for the privileged gates in §4; building and the unprivileged gates need nothing. The first three load/attach the datapath; `CAP_SYS_ADMIN` creates and enters the private ingress namespace (ADR-0038) |
@@ -24,10 +24,11 @@ systemd unit, which this page deliberately does not repeat.
 
 ## 2. Building
 
-There are two products, and the second one does not come from `cargo build`:
+The root workspace builds both shipped binaries by default. Build the eBPF
+object separately with Clang.
 
 ```bash
-cargo build --release                  # target/release/daer, target/release/daer-drb
+cargo build --release --locked --bins  # target/release/daer, target/release/daer-drb
 cargo xtask ebpf                       # target/ebpf/datapath.bpf.o  (needs clang)
 ```
 
@@ -68,11 +69,12 @@ archive. It writes to `target/dist` by default (`--out`, `--version`). The `pack
 it on every push, including a byte-for-byte reproducibility diff, so a packager that cannot run
 is caught by a merge rather than by a tag.
 
-The ABI is generated, not hand-written (ADR-0021). `ebpf/abi.toml` is the only place a map name,
-program name, discriminant or struct layout is declared, and `cargo xtask abi` writes both
-`ebpf/kern/daer_abi.h` and `crates/daer-ebpf/src/generated.rs` from it. Both are tracked, so a
-line that smells wrong is either a stale artifact — regenerate it — or a change that belongs in
-`abi.toml`.
+Edit `ebpf/abi.toml` to change a map name, program name, discriminant or layout
+(ADR-0021). Run `cargo xtask abi` to regenerate `ebpf/kern/daer_abi.h`,
+`ebpf/kern/daer_abi_assertions.h` and `crates/daer-ebpf/src/generated.rs`.
+The eBPF build runs this step too. Generation formats Rust in memory, skips
+unchanged files and replaces each changed file atomically. Commit all changed
+outputs. CI checks them with `cargo xtask abi --check`.
 
 ---
 
@@ -123,7 +125,7 @@ cargo nextest run --workspace -E 'kind(lib) + kind(bin)'
 cargo test --workspace --doc
 
 # L2: the root integration harness
-cargo build -p daer-cli -p daer-drb --bins
+cargo build --locked --bins
 cargo nextest run --workspace -E 'binary(integration)'
 
 # L3: the root e2e harness (most tests skip without privilege)

@@ -16,6 +16,7 @@ path = "src/lib.rs"
 workspace = true
 
 [workspace]
+default-members = [".", "crates/daer-cli", "crates/daer-drb"]
 resolver = "3"
 members = [
     "crates/daer-cli",
@@ -86,6 +87,7 @@ arc-swap = "1.9"
 aya = "0.14"
 clap = { version = "4.5", features = ["derive"] }
 fastrand = "2.3"
+http = "1"
 getrandom = "0.3"
 ml-kem = "0.2.3"
 rand_core = "0.6.4"
@@ -94,18 +96,19 @@ ipnet = "2.11"
 libc = "0.2"
 # Upstream transport library, locked via Cargo.lock. The tag names the released
 # combination.
-netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1", default-features = false, features = ["ws", "quic", "http3"] }
-netune-http1 = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1" }
-netune-tls = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1" }
-netune-trace = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1" }
-netune-ws = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1" }
-netune-quic = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1" }
-netune-http3 = { git = "https://github.com/ming2k/netune.git", tag = "v0.1.1" }
+netune = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1", default-features = false, features = ["ws", "quic", "http3"] }
+netune-http1 = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+netune-tls = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+netune-trace = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+netune-ws = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+netune-quic = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
+netune-http3 = { git = "https://github.com/ming2k/netune.git", tag = "v0.2.1" }
 regex = "1.11"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 socket2 = "0.6"
+etherparse = "0.19"
 sha2 = "0.10"
 thiserror = "2.0"
 toml = "1.1"

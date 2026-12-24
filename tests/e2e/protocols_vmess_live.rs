@@ -24,87 +24,26 @@
 //! client that always enables it cannot talk to a default server — which is why ADR-0030 makes it
 //! explicit rather than defaulted.
 
-use std::io::Write as _;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
+use super::protocol_fixture::{Xray, echo_server, xray};
+use crate::common::{Scratch, unused_port as free_port};
 use daer_proxy_protocols::{DialerOptions, ProxyDialer};
+use std::path::PathBuf;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const UUID: &str = "df4af3d0-030e-4062-baa6-eb9dd45298ef";
-
-fn xray() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("XRAY_BIN") {
-        let path = PathBuf::from(path);
-        return path.is_file().then_some(path);
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join("xray"))
-        .find(|candidate| candidate.is_file())
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("binds")
-        .local_addr()
-        .expect("has an address")
-        .port()
-}
-
-async fn echo_server() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds");
-    let address = listener.local_addr().expect("has an address");
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let mut buffer = [0u8; 1024];
-                loop {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(read) => {
-                            if stream.write_all(&buffer[..read]).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    address
-}
-
-struct Xray {
-    child: Child,
-}
-
-impl Drop for Xray {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 /// Starts an `xray` fixture with one VMess inbound.
 ///
 /// `extra_settings` goes into the user object (`"testseed"` and friends would, but the two flags
 /// this crate cares about are `AuthenticatedLength`/`NoTerminationSignal`, which Xray reads from
 /// `testsEnabled`).
-fn start(xray: &PathBuf, label: &str, network: &str, tests_enabled: &str) -> (Xray, u16, PathBuf) {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("daer-vmess-{}-{index}-{label}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("creates a temp dir");
-    let path = dir.join("config.json");
+fn start(
+    xray: &std::path::Path,
+    label: &str,
+    network: &str,
+    tests_enabled: &str,
+) -> (Xray, u16, PathBuf) {
     let port = free_port();
 
     let transport = if network == "ws" {
@@ -138,34 +77,8 @@ fn start(xray: &PathBuf, label: &str, network: &str, tests_enabled: &str) -> (Xr
 }}"#
     );
 
-    let mut file = std::fs::File::create(&path).expect("creates the config");
-    file.write_all(config.as_bytes())
-        .expect("writes the config");
-
-    let child = Command::new(xray)
-        .args(["run", "-c"])
-        .arg(&path)
-        .stdout(Stdio::from({
-            let log = std::env::temp_dir().join(format!(
-                "daer-vmess-{}-{index}-{label}.log",
-                std::process::id()
-            ));
-            std::fs::File::create(&log).expect("log file")
-        }))
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawns xray");
-
-    let fixture = Xray { child };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(Instant::now() < deadline, "xray never listened on {port}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let log = std::env::temp_dir().join(format!(
-        "daer-vmess-{}-{index}-{label}.log",
-        std::process::id()
-    ));
+    let fixture = Xray::start(xray, Scratch::new(label), &config, &[port]);
+    let log = fixture.log();
     (fixture, port, log)
 }
 
@@ -249,7 +162,7 @@ fn skip(test: &str) -> bool {
         return false;
     }
     eprintln!(
-        "skipping {test}: no `xray` binary on PATH and XRAY_BIN unset. VMess's wire format is only \
+        "skipped: {test}: no `xray` binary on PATH and XRAY_BIN unset. VMess's wire format is only \
          proven by a server that implements it, so a green run without this proves nothing."
     );
     true

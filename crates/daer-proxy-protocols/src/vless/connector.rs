@@ -20,12 +20,13 @@
 //!
 //! # UDP
 //!
-//! A UDP flow is a separate session whose payload is `[len 2][datagram]` framed
-//! (`MultiLengthPacketWriter` in the reference). Vision does not apply: the reference refuses
-//! a `RequestCommandUDP` under `xtls-rprx-vision` at the inbound, and its outbound rewrites a
-//! Vision UDP flow into XUDP instead. daer takes the first branch — a Vision node's UDP is
-//! refused with that reason rather than silently sent in a shape the node will drop.
+//! * `flow = "none"`: a classic VLESS UDP session (`Command::Udp`, `[len 2][datagram]`
+//!   framing).
+//! * `flow = "xtls-rprx-vision"`: UDP/443 (QUIC) is refused by protocol policy so clients
+//!   fall back to TCP; all other UDP ports travel over XUDP (`Command::Mux` + `mux.cool`).
+//! * `flow = "xtls-rprx-vision-udp443"`: all UDP ports, including 443, travel over XUDP.
 
+use daer_primitives::net::DatagramAdmission;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,7 +45,8 @@ use crate::server::ServerDialer;
 use crate::transport::TransportLayer;
 use crate::vless::response::ResponseHeaderStream;
 use crate::vless::vision::VisionStream;
-use crate::vless::{Command, Flow, Request, encode_request, parse_uuid};
+use crate::vless::xudp::XudpDatagramSession;
+use crate::vless::{Address, Command, Flow, Request, encode_request, parse_uuid};
 
 /// A VLESS node, with its layers already resolved.
 #[derive(Clone)]
@@ -335,32 +337,43 @@ impl VlessConnector {
         Arc::new(VlessDatagramConnector::new(self.clone()))
     }
 
-    /// Opens a VLESS UDP session.
+    /// Check the actual destination before allocating a connector.
+    pub fn datagram_connector_for(
+        &self,
+        port: u16,
+    ) -> DatagramAdmission<Arc<dyn DatagramConnector>> {
+        if self.flow.refuses_udp_port(port) {
+            DatagramAdmission::Denied
+        } else {
+            DatagramAdmission::Forward(self.datagram_connector())
+        }
+    }
+
+    /// Opens a VLESS UDP session (classic `Command::Udp` for `flow = "none"`, or XUDP
+    /// `Command::Mux` for Vision flows).
     ///
     /// # Errors
     ///
-    /// Refuses a Vision node's UDP with that reason: the reference closes the flow rather
-    /// than send a shape the node drops.
+    /// Refuses UDP/443 under plain `xtls-rprx-vision` (defense in depth for direct callers
+    /// that bypass [`Self::datagram_connector_for`]).
     pub async fn connect_datagram(
         &self,
         authority: &str,
         recorder: &TraceCollector,
     ) -> Result<EstablishedDatagrams, NetError> {
-        if self.flow.is_vision() {
-            return Err(NetError::Protocol(format!(
-                "node {} declares flow = {:?}: the reference refuses UDP under \
-                 xtls-rprx-vision (it rewrites the flow to XUDP instead, which daer does not \
-                 implement). Use flow = \"none\" for a node that must carry UDP, or declare \
-                 flow = \"xtls-rprx-vision-udp443\" if the node is configured for it",
-                self.server,
-                self.flow.as_str()
-            )));
+        let (address, port) = Address::parse(authority).map_err(NetError::Protocol)?;
+        // Raw netune connectors can be reused with a different authority.
+        if self.flow.refuses_udp_port(port) {
+            return Err(NetError::Protocol("Vision policy denies UDP/443".into()));
         }
 
+        let use_xudp = self.flow.is_vision();
         let header = encode_request(&Request {
             uuid: self.parsed_uuid,
-            command: Command::Udp,
-            flow: Flow::None,
+            command: if use_xudp { Command::Mux } else { Command::Udp },
+            // Xray's Vision inbound validates `addons.Flow == "xtls-rprx-vision"` even for
+            // `Command::Mux` (XUDP) and wraps the mux stream in Vision framing.
+            flow: if use_xudp { self.flow } else { Flow::None },
             authority,
         })
         .map_err(|error| NetError::Protocol(error.to_string()))?;
@@ -370,7 +383,6 @@ impl VlessConnector {
             .open_stream_until(recorder, deadline)
             .await
             .map_err(|error| error.into_net_error(&self.server))?;
-        let mut stream = opaque.stream;
         let remaining = ProxyProtocolError::remaining_until(
             deadline,
             daer_observe::DialStage::Handshake,
@@ -378,46 +390,36 @@ impl VlessConnector {
         )
         .map_err(|error| error.into_net_error(&self.server))?;
 
-        let addons = tokio::time::timeout(remaining, async {
-            stream.write_all(&header).await?;
-            stream.flush().await?;
+        let framed = tokio::time::timeout(remaining, self.write_head(opaque, &header))
+            .await
+            .map_err(|_| {
+                NetError::Connect(ConnectError::timeout(
+                    DiagnosticPhase::Proxy,
+                    &self.server,
+                    if use_xudp {
+                        "VLESS XUDP handshake"
+                    } else {
+                        "VLESS UDP handshake"
+                    },
+                    remaining,
+                ))
+            })?
+            .map_err(|error| {
+                NetError::Connect(ConnectError::protocol(
+                    DiagnosticPhase::Proxy,
+                    &self.server,
+                    format!("VLESS UDP handshake with {}: {error}", self.server),
+                ))
+            })?;
 
-            // The response header (`version || addon_len || addons`) precedes the first datagram,
-            // so it is consumed once rather than by every `recv`.
-            let mut response = [0u8; 2];
-            stream.read_exact(&mut response).await?;
-            if response[0] != 0 {
-                return Err(NetError::Protocol(format!(
-                    "VLESS response version {} is not 0",
-                    response[0]
-                )));
-            }
-            if response[1] > 0 {
-                let mut addons = vec![0u8; response[1] as usize];
-                stream.read_exact(&mut addons).await?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| {
-            NetError::Connect(ConnectError::timeout(
-                DiagnosticPhase::Proxy,
-                &self.server,
-                "VLESS UDP handshake",
-                remaining,
-            ))
-        })?;
-        addons.map_err(|error| match error {
-            other @ NetError::Protocol(_) => other,
-            other => NetError::Connect(ConnectError::protocol(
-                DiagnosticPhase::Proxy,
-                &self.server,
-                format!("VLESS UDP handshake with {}: {other}", self.server),
-            )),
-        })?;
+        let datagrams: Box<dyn DatagramTransport> = if use_xudp {
+            Box::new(XudpDatagramSession::new(framed, address, port)?)
+        } else {
+            Box::new(VlessDatagramSession::new(framed))
+        };
 
         Ok(EstablishedDatagrams {
-            datagrams: Box::new(VlessDatagramSession::new(stream)),
+            datagrams,
             local_port,
         })
     }
@@ -459,7 +461,8 @@ impl DatagramConnector for VlessDatagramConnector {
 
 /// A UDP session over a VLESS stream: `[len 2][payload]` in each direction.
 pub struct VlessDatagramSession {
-    stream: tokio::sync::Mutex<Box<dyn Transport>>,
+    reader: tokio::sync::Mutex<tokio::io::ReadHalf<Box<dyn Transport>>>,
+    writer: tokio::sync::Mutex<tokio::io::WriteHalf<Box<dyn Transport>>>,
 }
 
 impl std::fmt::Debug for VlessDatagramSession {
@@ -472,8 +475,10 @@ impl std::fmt::Debug for VlessDatagramSession {
 impl VlessDatagramSession {
     #[must_use]
     pub fn new(stream: Box<dyn Transport>) -> Self {
+        let (read, write) = tokio::io::split(stream);
         Self {
-            stream: tokio::sync::Mutex::new(stream),
+            reader: tokio::sync::Mutex::new(read),
+            writer: tokio::sync::Mutex::new(write),
         }
     }
 }
@@ -498,7 +503,7 @@ impl DatagramTransport for VlessDatagramSession {
                     "a VLESS datagram cannot exceed 65535 bytes",
                 )
             })?;
-            let mut stream = self.stream.lock().await;
+            let mut stream = self.writer.lock().await;
             stream.write_all(&length.to_be_bytes()).await?;
             stream.write_all(payload).await?;
             stream.flush().await?;
@@ -513,7 +518,7 @@ impl DatagramTransport for VlessDatagramSession {
         Box<dyn std::future::Future<Output = Result<usize, std::io::Error>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut stream = self.stream.lock().await;
+            let mut stream = self.reader.lock().await;
             let mut length_bytes = [0u8; 2];
             stream.read_exact(&mut length_bytes).await?;
             let length = u16::from_be_bytes(length_bytes) as usize;
@@ -605,5 +610,42 @@ mod tests {
             !rendered.contains("df4af3d0"),
             "the uuid is a credential: {rendered}"
         );
+    }
+
+    #[test]
+    fn vision_refuses_udp_443_at_policy_stage_and_allows_other_ports() {
+        let make = |flow| {
+            VlessConnector::new(
+                VlessParams {
+                    server: "node.example.com",
+                    port: 443,
+                    uuid: "df4af3d0-030e-4062-baa6-eb9dd45298ef",
+                    flow,
+                    security: Security::Tls(crate::security::tls::TlsParams {
+                        server_name: Some("cdn.example.com".to_owned()),
+                        allow_insecure: false,
+                        alpn: Vec::new(),
+                        fingerprint: None,
+                    }),
+                    transport: TransportLayer::Tcp,
+                },
+                DialerOptions::new(None, Duration::from_secs(1)),
+            )
+            .expect("builds")
+        };
+
+        let vision = make(Flow::Vision);
+        assert!(matches!(
+            vision.datagram_connector_for(443),
+            DatagramAdmission::Denied
+        ));
+        assert!(matches!(
+            vision.datagram_connector_for(53),
+            DatagramAdmission::Forward(_)
+        ));
+        assert!(matches!(
+            make(Flow::VisionUdp443).datagram_connector_for(443),
+            DatagramAdmission::Forward(_)
+        ));
     }
 }

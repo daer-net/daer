@@ -44,9 +44,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::Instant;
 
 use crate::error::ProxyProtocolError;
-use crate::hysteria2::auth::{self, H3Session};
+use crate::hysteria2::auth;
 use crate::hysteria2::brutal::BrutalConfig;
-use crate::hysteria2::datagram::{Hysteria2DatagramConnector, Hysteria2DatagramSession};
+use crate::hysteria2::datagram::{
+    DatagramRouter, Hysteria2DatagramConnector, Hysteria2DatagramSession,
+};
 use crate::hysteria2::hop::{HopSchedule, PortHopper, SocketStackFactory};
 use crate::hysteria2::obfs::Obfs;
 use crate::hysteria2::port_set::PortSet;
@@ -70,7 +72,7 @@ pub struct Hysteria2Connector {
     ports: PortSet,
     hopping: daer_config::PortHopping,
     options: DialerOptions,
-    state: Arc<AsyncMutex<Option<Connection>>>,
+    state: Arc<AsyncMutex<Option<Arc<Connection>>>>,
 }
 
 /// An authenticated connection and what the server said about it.
@@ -79,19 +81,22 @@ pub struct Hysteria2Connector {
 /// dropping the last reference to its endpoint closes every connection on it. That is a quiet
 /// failure — `connect` succeeds, then the first stream operation reports "closed" — so the
 /// endpoint lives exactly as long as the session does.
-#[derive(Clone)]
-pub(crate) struct Connection {
+pub(super) struct Connection {
     /// Kept alive for the connection's lifetime; owns the underlying QUIC endpoint.
-    _quic: Arc<QuicConnection>,
+    quic: QuicConnection,
     /// Kept alive so a hop schedule stops with the session rather than running on.
-    _hopper: Option<Arc<PortHopper>>,
-    /// Kept alive because dropping it closes the HTTP/3 session.
-    _h3: Arc<H3Session>,
-    connection: netune_quic::owned::Connection,
+    _hopper: Option<PortHopper>,
+    pub(super) datagrams: std::sync::OnceLock<DatagramRouter>,
     /// Whether the server will relay UDP (`Hysteria-UDP`).
     udp_enabled: bool,
     /// The rate the server will take, in bytes per second; `None` means it did not say.
     server_rx: Option<u64>,
+}
+
+impl Connection {
+    pub(super) fn transport(&self) -> &netune_quic::owned::Connection {
+        self.quic.connection()
+    }
 }
 
 impl std::fmt::Debug for Hysteria2Connector {
@@ -185,8 +190,11 @@ impl Hysteria2Connector {
             None => None,
         };
 
-        let (congestion, brutal) =
-            controller_for(params.congestion, params.up_mbps, params.down_mbps)?;
+        let congestion = params.congestion;
+        let brutal = congestion
+            .brutal_bits_per_second(params.up_mbps)
+            .map_err(ProxyProtocolError::UnsupportedLink)?
+            .map(|rate| Arc::new(BrutalConfig::from_bits_per_second(rate)));
 
         let server_name = params.sni.unwrap_or(params.server).to_owned();
         Ok(Self {
@@ -397,17 +405,16 @@ impl Hysteria2Connector {
         }
     }
 
-    /// Gets an authenticated connection or establishes one.
+    /// Gets an authenticated connection or establishes one within `deadline`.
     ///
     /// `collector` receives the QUIC handshake marks when an observer installed
     /// one; an unobserved dial passes the disabled collector and no trace is
     /// allocated.
-    /// Gets an authenticated connection or establishes one within `deadline`.
-    pub(crate) async fn get_or_dial_within(
+    async fn get_or_dial_within(
         &self,
         collector: &TraceCollector,
         deadline: Instant,
-    ) -> Result<Connection, ProxyProtocolError> {
+    ) -> Result<Arc<Connection>, ProxyProtocolError> {
         let authority = self.authority();
         let remaining = ProxyProtocolError::remaining_until(
             deadline,
@@ -426,7 +433,7 @@ impl Hysteria2Connector {
                 )
             })?;
         if let Some(connection) = state.as_ref()
-            && !connection.connection.is_closed()
+            && !connection.transport().is_closed()
         {
             return Ok(connection.clone());
         }
@@ -480,7 +487,7 @@ impl Hysteria2Connector {
             &authority,
         )?;
         let server_rx = self.down_mbps.saturating_mul(1_000_000) / 8;
-        let (outcome, h3) = tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             remaining,
             auth::authenticate(quic.connection(), &self.password, server_rx, collector),
         )
@@ -494,15 +501,13 @@ impl Hysteria2Connector {
                 ),
             )
         })??;
-        let connection = quic.connection().clone();
-        let opened = Connection {
-            _quic: Arc::new(quic),
-            _hopper: hopper.map(Arc::new),
-            _h3: Arc::new(h3),
-            connection,
+        let opened = Arc::new(Connection {
+            quic,
+            _hopper: hopper,
+            datagrams: std::sync::OnceLock::new(),
             udp_enabled: outcome.udp_enabled,
             server_rx: outcome.server_rx,
-        };
+        });
         *state = Some(opened.clone());
         Ok(opened)
     }
@@ -532,7 +537,7 @@ impl Hysteria2Connector {
         )?;
         let stream = tokio::time::timeout(
             remaining,
-            open_tcp_stream(&connection.connection, authority),
+            open_tcp_stream(connection.transport(), authority),
         )
         .await
         .map_err(|_| {
@@ -571,53 +576,11 @@ impl Hysteria2Connector {
                 self.server
             )));
         }
-        let session = Hysteria2DatagramSession::new(connection.connection, authority.to_owned());
+        let session = Hysteria2DatagramSession::new(connection, authority.to_owned())?;
         Ok(EstablishedDatagrams {
             datagrams: Box::new(session),
             local_port: None,
         })
-    }
-}
-
-/// Maps the node's congestion choice onto netune's profile algorithm and, for Brutal, its
-/// pluggable-controller seam.
-fn controller_for(
-    congestion: daer_config::Hysteria2Congestion,
-    up_mbps: u64,
-    down_mbps: u64,
-) -> Result<(daer_config::Hysteria2Congestion, Option<Arc<BrutalConfig>>), ProxyProtocolError> {
-    use daer_config::Hysteria2Congestion;
-
-    match congestion {
-        Hysteria2Congestion::Bbr | Hysteria2Congestion::Cubic | Hysteria2Congestion::NewReno => {
-            Ok((congestion, None))
-        }
-        Hysteria2Congestion::Brutal => {
-            // Brutal pins the *send* window, so the number it needs is this client's transmit
-            // rate — `up-mbps`, not `down-mbps`. Pinning a sender to its receive rate is the one
-            // mistake that makes Brutal worse than BBR: a node configured `up-mbps = 100,
-            // down-mbps = 200` would send at 200 Mbit into a 100 Mbit pipe, which is precisely the
-            // congestion Brutal exists to avoid.
-            //
-            // The reference reaches the same number from two inputs: `max_tx` (this key) and the
-            // server's `Hysteria-CC-RX`, as `actual_tx = min(server_rx, max_tx)`
-            // (`core/client/client.go`). Only the configured half is available here — see
-            // [`Hysteria2Connector::server_rx`] for why the other half cannot be applied.
-            let bits = up_mbps.saturating_mul(1_000_000);
-            if bits == 0 {
-                return Err(ProxyProtocolError::UnsupportedLink(
-                    "hysteria2: congestion = \"brutal\" pins the *send* window to `up-mbps`, so \
-                     that key must be set. `down-mbps` is this client's receive rate and is sent \
-                     to the server as Hysteria-CC-RX, which is a different number"
-                        .to_owned(),
-                ));
-            }
-            let _ = down_mbps;
-            Ok((
-                Hysteria2Congestion::Brutal,
-                Some(Arc::new(BrutalConfig::from_bits_per_second(bits))),
-            ))
-        }
     }
 }
 
@@ -770,28 +733,18 @@ mod tests {
 
     #[test]
     fn brutal_pins_to_the_send_rate_not_the_receive_rate() {
-        // The mistake this pins: `down-mbps` is the number that *also* goes out in
-        // `Hysteria-CC-RX`, so it is the tempting one to pin Brutal to. But Brutal pins the window
-        // a client *sends* with, so the rate is `up-mbps`. A client configured 100 up / 200 down
-        // would otherwise send at 200 Mbit into a 100 Mbit pipe — the exact congestion the
-        // controller exists to avoid.
         let ports = PortSet::single(443);
-        let with_up = controller_for(daer_config::Hysteria2Congestion::Brutal, 100, 200)
-            .expect("brutal with up-mbps builds");
-
-        // `down-mbps` alone is refused, not silently substituted.
-        //
-        let error = match controller_for(daer_config::Hysteria2Congestion::Brutal, 0, 200) {
-            Ok(_) => panic!("brutal with only down-mbps must be refused, not built"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("up-mbps"), "{error}");
-        assert!(
-            error.to_string().contains("Hysteria-CC-RX"),
-            "the message must distinguish the two rates: {error}"
-        );
-
-        // And the config validator says the same thing, so a node cannot load and then fail to dial.
+        let connector = Hysteria2Connector::new(
+            Hysteria2Params {
+                congestion: daer_config::Hysteria2Congestion::Brutal,
+                up_mbps: 100,
+                down_mbps: 200,
+                ..params(&ports)
+            },
+            options(),
+        )
+        .unwrap();
+        assert_eq!(connector.brutal.unwrap().bytes_per_second, 12_500_000);
         let error = Hysteria2Connector::new(
             Hysteria2Params {
                 congestion: daer_config::Hysteria2Congestion::Brutal,
@@ -803,7 +756,7 @@ mod tests {
         )
         .expect_err("a load-time refusal, not a dial-time one");
         assert!(error.to_string().contains("up-mbps"), "{error}");
-        let _ = with_up;
+        assert!(error.to_string().contains("Hysteria-CC-RX"), "{error}");
     }
 
     #[test]

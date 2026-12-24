@@ -36,6 +36,8 @@ use tokio::net::UdpSocket;
 
 use crate::error::RelayError;
 
+pub mod feedback;
+
 /// Which address family a datagram flow uses.
 ///
 /// The datapath has one listener slot per family (`1` for UDP4, `3` for UDP6), so both are
@@ -71,8 +73,10 @@ impl DatagramFamily {
 ///
 /// The payload is left in the caller's buffer; this type is the addressing answer, which
 /// is the part the data path has to get right.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Datagram {
+    /// One-use kernel packet evidence. Ordinary socket reads have no IP header.
+    pub feedback: Option<feedback::Feedback>,
     /// The run-local correlation ID for the datagram's first session observation.
     pub flow_id: daer_observe::FlowId,
     /// The client that sent it.
@@ -97,6 +101,16 @@ pub trait DatagramIngress: Send + Sync + std::fmt::Debug {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Datagram, RelayError>> + Send + 'a>,
     >;
+
+    /// Whether this listener has a live, daemon-scoped feedback capability.
+    fn feedback_enabled(&self) -> bool {
+        false
+    }
+
+    /// Installs feedback before serving. Socket-only implementations can decline.
+    fn enable_feedback(&self, _: feedback::Responder) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     /// Sends one reply datagram to `peer`, **from** `source`.
     ///
@@ -143,6 +157,19 @@ pub trait DatagramIngress: Send + Sync + std::fmt::Debug {
 }
 
 impl DatagramIngress for TransparentDatagramListener {
+    fn feedback_enabled(&self) -> bool {
+        self.feedback.get().is_some()
+    }
+
+    fn enable_feedback(&self, responder: feedback::Responder) -> io::Result<()> {
+        for fd in [self.v4.as_raw_fd(), self.v6.as_raw_fd()] {
+            set_int_option(fd, libc::SOL_SOCKET, libc::SO_RCVMARK, 1)?;
+        }
+        self.feedback
+            .set(responder)
+            .map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
     fn recv<'a>(
         &'a self,
         buffer: &'a mut [u8],
@@ -200,6 +227,7 @@ pub trait ReplySocketFactory: std::fmt::Debug + Send + Sync {
 /// flow.
 #[derive(Debug)]
 pub struct TransparentDatagramListener {
+    feedback: std::sync::OnceLock<feedback::Responder>,
     v4: UdpSocket,
     v6: UdpSocket,
     port: u16,
@@ -356,6 +384,7 @@ impl TransparentDatagramListener {
             port,
             socket_mark,
             sources: std::sync::Mutex::new(ReplySockets::default()),
+            feedback: std::sync::OnceLock::new(),
             reply_factory: None,
             ids: Arc::new(daer_observe::Ids::new()),
         })
@@ -504,11 +533,16 @@ impl TransparentDatagramListener {
     /// Turns a decoded datagram into a [`Datagram`].
     fn accept_datagram(
         &self,
-        (source, destination, len): (SocketAddr, SocketAddr, usize),
+        (source, destination, len, token): Received,
     ) -> Result<Datagram, RelayError> {
         let destination = unmap(destination);
         Ok(Datagram {
             flow_id: self.ids.flow(),
+            feedback: self
+                .feedback
+                .get()
+                .zip(token)
+                .map(|(sender, token)| sender.ticket(token, source, destination)),
             source: unmap(source),
             destination,
             len,
@@ -517,7 +551,7 @@ impl TransparentDatagramListener {
 }
 
 /// What `recvmsg` produced: the endpoints and payload length, when redirected.
-type Received = (SocketAddr, SocketAddr, usize);
+type Received = (SocketAddr, SocketAddr, usize, Option<u32>);
 
 /// Receives one datagram and decodes its original-destination control message.
 ///
@@ -560,8 +594,8 @@ fn recvmsg_once(fd: RawFd, buffer: &mut [u8]) -> io::Result<Option<Received>> {
 
     // SAFETY: `header.msg_control` describes the live `control` buffer for the length the
     // kernel reported in `msg_controllen`.
-    let destination = unsafe { original_destination(&header) };
-    Ok(destination.map(|destination| (source, destination, received as usize)))
+    let (destination, mark) = unsafe { ancillary(&header) };
+    Ok(destination.map(|destination| (source, destination, received as usize, mark)))
 }
 
 /// Decodes the `IP_ORIGDSTADDR`/`IPV6_ORIGDSTADDR` ancillary message, if present.
@@ -570,7 +604,9 @@ fn recvmsg_once(fd: RawFd, buffer: &mut [u8]) -> io::Result<Option<Received>> {
 ///
 /// `header` must describe a control buffer that is live and at least
 /// `header.msg_controllen` bytes long, with each message inside it valid.
-unsafe fn original_destination(header: &libc::msghdr) -> Option<SocketAddr> {
+unsafe fn ancillary(header: &libc::msghdr) -> (Option<SocketAddr>, Option<u32>) {
+    let mut destination = None;
+    let mut mark = None;
     // SAFETY: `header` describes a live control buffer for `msg_controllen` bytes, which
     // is the precondition `CMSG_FIRSTHDR` requires (documented on the caller).
     let mut current = unsafe { libc::CMSG_FIRSTHDR(header) };
@@ -584,25 +620,41 @@ unsafe fn original_destination(header: &libc::msghdr) -> Option<SocketAddr> {
                 libc::CMSG_DATA(current),
             )
         };
-        let is_original_destination = (level == libc::IPPROTO_IP && kind == libc::IP_ORIGDSTADDR)
-            || (level == libc::IPPROTO_IPV6 && kind == libc::IPV6_ORIGDSTADDR);
-        if is_original_destination {
-            // SAFETY: the kernel reported the family's `sockaddr` as this message's
-            // payload, and the buffer was sized to hold a `sockaddr_storage`.
-            let storage: libc::sockaddr_storage = unsafe { std::ptr::read_unaligned(data.cast()) };
-            return socket_addr_from(&storage);
+        // SAFETY: current points to a live cmsghdr. Validate the payload width
+        // before reading it. A sockaddr_in is smaller than sockaddr_storage.
+        let len = unsafe { (*current).cmsg_len as usize };
+        let width = match (level, kind) {
+            (libc::IPPROTO_IP, libc::IP_ORIGDSTADDR) => Some(mem::size_of::<libc::sockaddr_in>()),
+            (libc::IPPROTO_IPV6, libc::IPV6_ORIGDSTADDR) => {
+                Some(mem::size_of::<libc::sockaddr_in6>())
+            }
+            _ => None,
+        };
+        // SAFETY: CMSG_LEN is pure arithmetic. The caller guarantees a valid buffer.
+        let fits = |size| len >= unsafe { libc::CMSG_LEN(size as u32) as usize };
+        if let Some(size) = width.filter(|size| fits(*size)) {
+            // SAFETY: copy only the reported family width into a zeroed, larger storage.
+            let storage = unsafe {
+                let mut storage: libc::sockaddr_storage = mem::zeroed();
+                std::ptr::copy_nonoverlapping(data, std::ptr::from_mut(&mut storage).cast(), size);
+                storage
+            };
+            destination = socket_addr_from(&storage);
+        } else if level == libc::SOL_SOCKET && kind == libc::SO_MARK && fits(4) {
+            // SAFETY: Linux delivers SO_RCVMARK as one native u32 in SO_MARK.
+            mark = Some(unsafe { std::ptr::read_unaligned(data.cast::<u32>()) });
         }
         // SAFETY: `current` is a message inside the caller's live buffer.
         current = unsafe { libc::CMSG_NXTHDR(header, current) };
     }
-    None
+    (destination, mark)
 }
 
 /// Room for the largest original-destination message either family can produce.
 fn control_buffer_len() -> usize {
     let size = mem::size_of::<libc::sockaddr_storage>();
     // SAFETY: `CMSG_SPACE` is a pure arithmetic macro over the length.
-    unsafe { libc::CMSG_SPACE(size as u32) as usize }
+    unsafe { (libc::CMSG_SPACE(size as u32) + libc::CMSG_SPACE(4)) as usize }
 }
 
 /// Reads a `sockaddr_storage` into a `SocketAddr`.
