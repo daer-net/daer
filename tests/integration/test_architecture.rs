@@ -152,7 +152,7 @@ fn default_build_includes_both_shipped_binaries() {
 fn ci_runs_both_harness_layers() {
     let workflow =
         fs::read_to_string(workspace_path(CI_WORKFLOW)).expect("CI workflow is readable");
-    for needle in ["binary(integration)", "binary(e2e)"] {
+    for needle in ["binary(integration)", "binary(e2e) & test(/^protocols_/)"] {
         assert!(
             workflow.contains(needle),
             "CI does not run nextest filter `{needle}`; the layer is not gated"
@@ -194,6 +194,10 @@ fn ci_builds_and_verifies_the_release_artifacts() {
         "needs: [version, verify]",
         "needs: [build, version, lifecycle]",
         "tests/fixtures/lifecycle.sh",
+        "tests/fixtures/drb-budget.sh",
+        "tests/fixtures/previous-release.sha256",
+        "actions/attest@",
+        "github.event_name == 'push'",
     ] {
         assert!(
             release.contains(needle),

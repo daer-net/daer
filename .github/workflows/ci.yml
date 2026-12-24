@@ -7,8 +7,10 @@ on:
   workflow_dispatch:
   workflow_call:
 
-# A new push to the same branch makes the previous run irrelevant; cancelling it frees the
-# runners the privileged jobs need.
+permissions:
+  contents: read
+
+# Only superseded pull requests cancel a running verification.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -17,15 +19,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  supply-chain:
+    uses: ./.github/workflows/security.yml
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: shellcheck@0.11.0
+      - name: Check workflow syntax and embedded shell
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 60 -o "$RUNNER_TEMP/actionlint.tar.gz" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --strict --check
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/actionlint.tar.gz" actionlint
+          "$RUNNER_TEMP/actionlint"
+      - name: Check tracked shell scripts
+        shell: bash
+        run: git ls-files -z -- '*.sh' | xargs -0 shellcheck
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Acceptance checker controls
         run: PYTHONPATH=scripts python3 tests/fixtures/acceptance_test.py
       - name: Format
@@ -43,7 +73,9 @@ jobs:
       - name: Incident records
         run: cargo xtask incident --check
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Tests are selected with nextest filtersets (ADR-0052). The architecture audit is a
@@ -51,11 +83,7 @@ jobs:
       # test that proves the harness structure.
       - name: Unit tests (L1)
         run: cargo nextest run --workspace -E 'kind(lib) + kind(bin)' --locked --profile ci
-      # The case-discovery rule the kernel gate depends on lives in the `e2e` binary, and
-      # `binary(e2e)` is otherwise only run as root in the privileged jobs. These specific
-      # tests need no capability, so they run here as well: when the harness that *drives*
-      # the kernel cases stops discovering them, the fast job says so instead of the root-only
-      # job failing on a tag (INC-0002).
+      # Catch broken kernel case discovery without privileges (INC-0002).
       - name: Harness self-checks (L1, inside the e2e binary)
         run: |
           cargo nextest run -p daer-tests --locked --profile ci \
@@ -70,33 +98,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
       - name: Build the binaries the CLI tests exercise
         run: cargo build -p daer-cli -p daer-drb --bins --locked
       - name: Integration tests (L2)
         run: cargo nextest run --workspace -E 'binary(integration)' --locked --profile ci
 
-  # Advisory, license, source and duplicate-version policy in `deny.toml`.
-  # A lockfile update is the usual way a vulnerable or non-permissive dependency
-  # arrives, so this gate belongs on every push, not only on release.
-  supply-chain:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: EmbarkStudios/cargo-deny-action@v2
-
   package:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install the datapath toolchain
         run: |
           set -euo pipefail
@@ -161,11 +189,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
       - name: Install the fixture tools
         # `xray` is the reference implementation the interop test spawns; `nftables` is what the
         # transparent test installs its own redirect with. Both are released binaries, not
@@ -233,19 +267,17 @@ jobs:
             echo "::error::a kernel datapath test skipped; the privileged gate must run"
             exit 1
           fi
-      - name: Reference server interoperability
+      - name: Protocol contracts and reference server interoperability
         env:
           HYSTERIA_BIN: /tmp/hysteria
         run: |
           set -euo pipefail
-          for suite in reality_interop vision_tls_inside layer_matrix vmess_live hysteria2_live; do
-            cargo nextest run -p daer-tests -E "binary(e2e) & test(~protocols_${suite}::)" \
-              --locked --no-capture --no-fail-fast 2>&1 | tee /tmp/interop.log
-            if grep -q "skipped: " /tmp/interop.log; then
-              echo "::error::reference server suite ${suite} skipped"
-              exit 1
-            fi
-          done
+          cargo nextest run -p daer-tests --locked --profile ci --no-capture --no-tests fail \
+            -E 'binary(e2e) & test(/^protocols_/)' 2>&1 | tee /tmp/interop.log
+          if grep -q 'skipped: ' /tmp/interop.log; then
+            echo "::error::a protocol test skipped despite installed reference servers"
+            exit 1
+          fi
 
   # The user-space ingress path: a real tproxy redirect reaches `daer run` and comes back,
   # the two-namespace UDP topologies run, the private ingress lifecycle is exercised, and a
@@ -255,11 +287,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
       - name: Install the fixture tools
         # `nsenter` (util-linux) is installed explicitly: the DHCP fixture enters its
         # namespace with it instead of `ip netns exec`, because `ip netns exec` remounts
@@ -321,9 +359,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install clang
         run: |
           set -euo pipefail
@@ -332,7 +374,9 @@ jobs:
       - name: Build the datapath object
         run: cargo xtask ebpf
       - name: Install nextest
-        uses: taiki-e/install-action@nextest
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-nextest
       - name: Check the ABI against it
         run: cargo nextest run -p daer-tests -E 'test(~ebpf_object)' --locked
       # The same unprivileged gate the package build runs: the object this job

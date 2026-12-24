@@ -7,30 +7,47 @@
 //! *slower*, and the artifact was 61% larger. The claim survived because it was never measured.
 //! So the model is written down here as executable assertions rather than as prose.
 //!
-//! Run with a real corpus:
-//!
-//! ```text
-//! DAER_DRB_CORPUS=/path/to/geosite-cn.drb cargo test -p daer-routing --release \
-//!     --test artifact_budget -- --nocapture --ignored
-//! ```
-//!
-//! Without `DAER_DRB_CORPUS` the tests skip, so CI on a machine with no corpus stays green while
-//! a developer with one gets the real numbers.
+//! Run the release checks with `bash tests/fixtures/drb-budget.sh`. Explicitly
+//! selecting this suite without its corpus must fail, even on a developer machine.
 
-use std::path::PathBuf;
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use daer_routing::DrbSet;
 
-fn corpus() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var("DAER_DRB_CORPUS").ok()?);
-    path.is_file().then_some(path)
+fn corpus() -> PathBuf {
+    std::env::var_os("DAER_DRB_CORPUS")
+        .expect("set DAER_DRB_CORPUS or run tests/fixtures/drb-budget.sh")
+        .into()
 }
 
-fn load(path: &PathBuf) -> (Vec<u8>, DrbSet) {
+fn load(path: &Path) -> (Vec<u8>, DrbSet) {
     let bytes = std::fs::read(path).expect("reads the corpus");
     let set = DrbSet::decode(&bytes).expect("decodes the corpus");
+    assert_eq!(
+        set.domain_patterns(),
+        108_118,
+        "unexpected pinned CN corpus"
+    );
+    // An empty or unrelated table could satisfy every size and latency limit.
+    for name in HITS {
+        assert!(set.matches_domain(name), "expected a corpus hit for {name}");
+    }
+    for name in MISSES {
+        assert!(
+            !set.matches_domain(name),
+            "expected a corpus miss for {name}"
+        );
+    }
     (bytes, set)
+}
+
+// A scheduling pause on a shared runner should not dominate the regression budget.
+fn median(mut measure: impl FnMut() -> Duration) -> Duration {
+    let mut samples = [(); 5].map(|()| measure());
+    samples.sort_unstable();
+    samples[samples.len() / 2]
 }
 
 /// Names a "domestic" rule set is expected to match, and names it is not.
@@ -65,21 +82,18 @@ fn time_lookups(set: &DrbSet, names: &[&str], iterations: usize) -> Duration {
     let mut sink = 0usize;
     for _ in 0..iterations {
         for name in names {
-            sink += usize::from(set.matches_domain(name));
+            sink += usize::from(set.matches_domain(black_box(name)));
         }
     }
     // Keep the work observable so the optimiser cannot delete the loop.
-    assert!(sink <= iterations * names.len());
+    black_box(sink);
     start.elapsed()
 }
 
 #[test]
-#[ignore = "needs DAER_DRB_CORPUS; run with --ignored and a real artifact"]
+#[ignore = "needs the pinned CN dataset from tests/fixtures/drb-budget.sh"]
 fn the_artifact_fits_its_size_budget() {
-    let Some(path) = corpus() else {
-        eprintln!("skipping: set DAER_DRB_CORPUS to a real .drb artifact");
-        return;
-    };
+    let path = corpus();
     let (bytes, set) = load(&path);
     eprintln!(
         "{}: {} bytes, {} ip intervals, {} domain patterns",
@@ -88,8 +102,7 @@ fn the_artifact_fits_its_size_budget() {
         set.v4_intervals.len() + set.v6_intervals.len(),
         set.domain_patterns(),
     );
-    // A published artifact is downloaded by every client, every day. Anything past a megabyte
-    // per set is a bandwidth decision nobody signed off on.
+    // The download budget applies to a complete rule set.
     assert!(
         bytes.len() < 8 << 20,
         "{} is {} bytes; past the 8 MiB budget",
@@ -99,12 +112,9 @@ fn the_artifact_fits_its_size_budget() {
 }
 
 #[test]
-#[ignore = "needs DAER_DRB_CORPUS; run with --ignored and a real artifact"]
+#[ignore = "needs the pinned CN dataset from tests/fixtures/drb-budget.sh"]
 fn a_miss_is_not_more_expensive_than_a_hit() {
-    let Some(path) = corpus() else {
-        eprintln!("skipping: set DAER_DRB_CORPUS to a real .drb artifact");
-        return;
-    };
+    let path = corpus();
     let (_, set) = load(&path);
     const ITERATIONS: usize = 20_000;
 
@@ -112,8 +122,8 @@ fn a_miss_is_not_more_expensive_than_a_hit() {
     let _ = time_lookups(&set, HITS, 100);
     let _ = time_lookups(&set, MISSES, 100);
 
-    let hit = time_lookups(&set, HITS, ITERATIONS);
-    let miss = time_lookups(&set, MISSES, ITERATIONS);
+    let hit = median(|| time_lookups(&set, HITS, ITERATIONS));
+    let miss = median(|| time_lookups(&set, MISSES, ITERATIONS));
     let per_hit = hit / (ITERATIONS * HITS.len()) as u32;
     let per_miss = miss / (ITERATIONS * MISSES.len()) as u32;
     eprintln!("hit  {per_hit:?}/lookup");
@@ -130,17 +140,14 @@ fn a_miss_is_not_more_expensive_than_a_hit() {
 }
 
 #[test]
-#[ignore = "needs DAER_DRB_CORPUS; run with --ignored and a real artifact"]
+#[ignore = "needs the pinned CN dataset from tests/fixtures/drb-budget.sh"]
 fn lookup_stays_within_its_latency_budget() {
-    let Some(path) = corpus() else {
-        eprintln!("skipping: set DAER_DRB_CORPUS to a real .drb artifact");
-        return;
-    };
+    let path = corpus();
     let (_, set) = load(&path);
     const ITERATIONS: usize = 20_000;
 
     let _ = time_lookups(&set, HITS, 100);
-    let elapsed = time_lookups(&set, HITS, ITERATIONS);
+    let elapsed = median(|| time_lookups(&set, HITS, ITERATIONS));
     let per_lookup = elapsed / (ITERATIONS * HITS.len()) as u32;
     eprintln!(
         "{per_lookup:?}/lookup over {} patterns",
@@ -157,16 +164,17 @@ fn lookup_stays_within_its_latency_budget() {
 }
 
 #[test]
-#[ignore = "needs DAER_DRB_CORPUS; run with --ignored and a real artifact"]
+#[ignore = "needs the pinned CN dataset from tests/fixtures/drb-budget.sh"]
 fn decoding_is_cheap_enough_for_a_reload() {
-    let Some(path) = corpus() else {
-        eprintln!("skipping: set DAER_DRB_CORPUS to a real .drb artifact");
-        return;
-    };
-    let bytes = std::fs::read(&path).expect("reads");
-    let start = Instant::now();
-    let set = DrbSet::decode(&bytes).expect("decodes");
-    let elapsed = start.elapsed();
+    let path = corpus();
+    let (bytes, set) = load(&path);
+    let elapsed = median(|| {
+        let start = Instant::now();
+        let decoded = DrbSet::decode(black_box(&bytes)).expect("decodes");
+        let elapsed = start.elapsed();
+        black_box(decoded);
+        elapsed
+    });
     eprintln!(
         "decode {:?} for {} patterns ({} bytes)",
         elapsed,
@@ -182,12 +190,9 @@ fn decoding_is_cheap_enough_for_a_reload() {
 }
 
 #[test]
-#[ignore = "needs DAER_DRB_CORPUS; run with --ignored and a real artifact"]
+#[ignore = "needs the pinned CN dataset from tests/fixtures/drb-budget.sh"]
 fn every_hit_and_miss_agrees_with_a_reference_matcher() {
-    let Some(path) = corpus() else {
-        eprintln!("skipping: set DAER_DRB_CORPUS to a real .drb artifact");
-        return;
-    };
+    let path = corpus();
     let (_, set) = load(&path);
 
     // The reference is the decompiled rule set: if the table and the rules it claims to encode

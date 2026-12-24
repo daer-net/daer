@@ -270,8 +270,23 @@ the commands there are the precise local equivalents of the CI jobs. Host prepar
 
 ## 7. CI mapping
 
+[CI](../../.github/workflows/ci.yml) runs on pull requests, pushes to main and
+manual dispatch. [Release](../../.github/workflows/release.yml) calls CI on
+the candidate commit. CI calls [Security](../../.github/workflows/security.yml)
+once per run, so both paths enforce the same dependency policy.
+Security also runs independently on Mondays at 03:17 UTC and on manual dispatch.
+Reproduce the policy check with `cargo deny --locked --all-features check`.
+The workflow installs the checksummed cargo-deny binary directly.
+
+External actions use full commit IDs. [Dependabot](../../.github/dependabot.yml)
+groups action updates weekly. Review tool versions and checksums in shell steps
+separately when upgrading the fixtures.
+
 | Job | Layer | What it proves |
 | :--- | :--- | :--- |
+| `lint` | Automation | actionlint checks workflows and embedded shell, ShellCheck checks tracked shell scripts |
+| `supply-chain` | Dependencies | cargo-deny checks advisories, licenses, bans and sources |
+| `package` | L4 | installed binaries and configuration work and repeat packaging produces identical archives |
 | `test` | L1 + doc | unit tests and doctests pass |
 | `integration` | L2 | real components compose over loopback; the test architecture audit runs here |
 | `kernel-datapath` | L3 | object loads, TCX attaches, in-kernel datapath cases, Xray and Hysteria 2 interop |
@@ -283,11 +298,42 @@ A green `test` job alone is not a delivery claim. The release gate remains
 
 ### Protocol reference servers
 
-The protocol gate runs five suites against local reference processes. To reproduce
-it, put Xray and Hysteria on `PATH` or set `XRAY_BIN` and `HYSTERIA_BIN` to the
-executables. Install OpenSSL for temporary certificates and `ss` from iproute2
-for UDP readiness. CI pins the downloads and checks their SHA-256 digests.
-Every suite must select tests and complete without a `skipped: ` message.
+The protocol gate selects every non-ignored test whose module starts with
+`protocols_`. Add new protocol modules to [the E2E harness](../../tests/e2e/main.rs)
+with that prefix. Reserve explicit ignores for cases that require a separate lab,
+network or site credentials. Install Xray and Hysteria on `PATH` or set
+`XRAY_BIN` and `HYSTERIA_BIN`. The fixtures also use OpenSSL and iproute2.
+CI verifies the reference binary digests and fails on any runtime `skipped: ` marker.
+
+```bash
+cargo nextest run -p daer-tests --locked --profile ci --no-capture --no-tests fail \
+  -E 'binary(e2e) & test(/^protocols_/)'
+```
+
+### Release checks
+
+Manual dispatch builds and tests both architectures without publishing. Only a
+push of the matching version tag can publish. Before tagging, put the candidate
+first in the [changelog](../../CHANGELOG.md) and update the
+[baseline digests](../../tests/fixtures/previous-release.sha256) from the
+previous stable release. Check both architecture archives against its published
+SHA256SUMS. The workflow checks the filenames against the changelog and verifies
+the downloaded bytes before installing them on disposable VMs.
+
+The x86_64 build runs `bash tests/fixtures/drb-budget.sh`. The
+[fixture](../../tests/fixtures/drb-budget.sh) verifies a pinned geosite snapshot,
+extracts the CN rules and compiles them with the candidate daer-drb. When updating
+the dataset, review the domain count, positive and negative probes and budgets in
+[the integration suite](../../tests/integration/routing_artifact_budget.rs).
+A missing corpus, empty test selection, incorrect match, oversized archive or
+exceeded timing budget fails the job. Timing uses the median of five samples.
+These limits detect large regressions. Measure sustained throughput and tail
+latency on a dedicated target under representative traffic.
+
+The tag job verifies the combined checksums and attests the archives and
+SHA256SUMS before publication. To verify a downloaded file, run
+`gh attestation verify FILE --repo daer-net/daer` with the file path in place
+of `FILE`.
 
 ## 8. Known gaps
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- CI now runs all local protocol suites and checks workflows and shell scripts.
+  The weekly dependency check also runs during CI without pulling a Docker image.
+- Release builds check DRB budgets against a pinned dataset, exercise upgrades
+  from published packages and attest the verified downloads.
+
+### Fixed
+
+- The transparent TCP test now detects direct connections when the proxy is absent
+  and verifies that removing the redirect restores access to the origin.
+
 ## [0.1.10] - 2026-12-24
 
 ### Fixed

@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! DAER_REALITY_LINK='vless://…?security=reality&flow=xtls-rprx-vision&pbk=…' \
-//!     cargo test -p daer-outbound --test reality_live -- --nocapture --include-ignored
+//!     cargo test -p daer-tests --test e2e -- --ignored protocols_reality_live::
 //! ```
 //!
 //! Ignored by default: it needs the network and a node. `tests/vision_lab.rs` is the same
@@ -51,14 +51,9 @@ fn options() -> DialerOptions {
 }
 
 #[test]
+#[ignore = "needs a site-specific DAER_REALITY_LINK"]
 fn the_link_parses_into_what_reality_needs() {
-    // Skipped without the env var: a unit-shaped test that needs a credential would fail
-    // every `cargo test` on a machine that has none.
-    let Ok(link) = std::env::var("DAER_REALITY_LINK") else {
-        return;
-    };
-    let dialer = ProxyDialer::from_link(&link, options()).expect("the link must parse");
-    println!("parsed: {dialer:?}");
+    ProxyDialer::from_link(&link(), options()).expect("the link must parse");
 }
 
 #[tokio::test(flavor = "current_thread")]

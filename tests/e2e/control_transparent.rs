@@ -14,9 +14,8 @@
 //! 1. **A nonce only the daemon's origin can produce.** The origin's body is generated per run.
 //! 2. **A liveness assertion on the daemon.** The flow must be counted by `Daemon::stats()`; a
 //!    client that reached the origin without being redirected would not appear there.
-//! 3. **A negative control.** The same request, with the redirect removed, must *fail*. If the
-//!    control succeeds the fixture is bypassing the proxy and the test reports the fixture as
-//!    broken instead of passing.
+//! 3. **A negative control.** With no transparent listener the connection must time out.
+//!    Removing the redirect must restore direct access to the same origin.
 //!
 //! # Why it installs its own redirect
 //!
@@ -25,12 +24,14 @@
 //! the test **skips with a reason**; the privileged CI job runs the same `e2e` binary as root
 //! and fails on that line. An ignored test nobody runs is how the vacuous version survived.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::Command;
 use std::time::Duration;
 
 use daer_control::{Daemon, RouterOptions};
+
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: origin\r\nConnection: close\r\n\r\n";
 
 /// Where the origin listens.
 ///
@@ -160,29 +161,20 @@ fn install_redirect(port: u16) -> bool {
     }
     // The origin address is the match: nothing else on this namespace is redirected, so the
     // daemon's own dial to the origin (which carries `so-mark`) is the only way out.
-    let rule = format!(
-        "ip daddr {} tcp dport {} tproxy to :{port}",
-        ORIGIN.ip(),
-        ORIGIN.port()
-    );
-    let mut args = vec![
-        "add",
-        "rule",
-        "ip",
-        "daer-test",
-        "pre",
-        "meta",
-        "mark",
-        "0x64616572",
-        "return",
-    ];
-    if !nft(&args) {
-        let _ = nft(&["delete", "table", "ip", "daer-test"]);
-        return false;
-    }
-    args = vec!["add", "rule", "ip", "daer-test", "pre"];
-    args.extend(rule.split(' '));
-    let installed = nft(&args);
+    // nft_tproxy breaks out of the current rule when no transparent socket matches.
+    // Accept successful assignments and drop only unmatched attempts to this origin.
+    let target = format!("ip daddr {} tcp dport {}", ORIGIN.ip(), ORIGIN.port());
+    let installed = [
+        format!("meta mark {MARK} return"),
+        format!("{target} tproxy to :{port} accept"),
+        format!("{target} drop"),
+    ]
+    .iter()
+    .all(|rule| {
+        let mut args = vec!["add", "rule", "ip", "daer-test", "pre"];
+        args.extend(rule.split_whitespace());
+        nft(&args)
+    });
     if !installed {
         let _ = nft(&["delete", "table", "ip", "daer-test"]);
     }
@@ -529,6 +521,14 @@ fn spawn_origin_at(address: SocketAddr, nonce: String) -> Origin {
         while !thread_stop.load(std::sync::atomic::Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Closing with unread request bytes can reset an otherwise valid reply.
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = [0; REQUEST.len()];
+                    if stream.read_exact(&mut request).is_err() || request != REQUEST {
+                        continue;
+                    }
                     let body = nonce.clone();
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -565,9 +565,7 @@ async fn request_at(address: SocketAddr) -> std::io::Result<String> {
     )
     .await
     .map_err(|_| std::io::Error::other("connect timed out"))??;
-    stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: origin\r\nConnection: close\r\n\r\n")
-        .await?;
+    stream.write_all(REQUEST).await?;
     let mut reply = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut reply))
         .await
@@ -726,25 +724,24 @@ async fn the_negative_control_fails_without_the_daemon() {
         );
         return;
     }
-    // No daemon listens on 12_348, so the redirect lands on a closed port and the client must
-    // fail. If this ever succeeds, the origin is reachable without the proxy and
-    // `a_redirected_flow_is_proxied_by_the_daemon` proves nothing.
     let nonce = nonce();
-    let origin = spawn_origin(nonce.clone());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let result = request().await;
+    let _origin = spawn_origin(nonce.clone());
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::net::TcpStream::connect(ORIGIN),
+    )
+    .await;
     remove_redirect();
-    drop(origin);
 
-    match result {
-        Err(_) => {}
-        Ok(reply) if reply.contains(&nonce) => panic!(
-            "the fixture is broken: the origin answered {reply:?} with the tproxy rule pointing \
-             at a closed port, so the redirect is not intercepting this flow"
-        ),
-        Ok(reply) => panic!("unexpected reply with no daemon listening: {reply:?}"),
-    }
+    // A broken origin or a reset after connect must never count as interception.
+    assert!(
+        attempt.is_err(),
+        "expected a dropped SYN without a listener, got {attempt:?}"
+    );
+    let reply = request()
+        .await
+        .expect("the unredirected origin must answer");
+    assert!(reply.contains(&nonce), "wrong direct response: {reply:?}");
 }
 
 /// A datagram is redirected by `tproxy`, decided by the daemon, relayed to the origin, and the

@@ -1,0 +1,29 @@
+name: security
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    # Re-evaluate the lockfile even when no code changes.
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # Fetch the checksummed binary directly, without building a Docker image.
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check advisories, licenses, bans and sources
+        run: cargo deny --locked --all-features check
