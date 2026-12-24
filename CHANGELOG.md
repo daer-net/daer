@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.1.11] - 2026-12-24
+
+This release includes the changes from the unpublished v0.1.10 tag.
+
 ### Changed
 
 - CI now runs all local protocol suites and checks workflows and shell scripts.
@@ -19,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The transparent TCP test now detects direct connections when the proxy is absent
   and verifies that removing the redirect restores access to the origin.
 
-## [0.1.10] - 2026-12-24
+## Unpublished tag v0.1.10 - 2026-12-24
 
 ### Fixed
 

@@ -3,11 +3,12 @@
 This page is the release gate for putting `daer` in front of real traffic. It is not a
 feature list. A build that passes unit tests is not automatically a production build.
 
-> **Decision on 2026-12-24 — hold general deployment.** Use 0.1.10
+> **Decision on 2026-12-24 — hold general deployment.** Use 0.1.11
 > for isolated staging. Recheck the final release commit on its target host.
 
 ## Evidence for this candidate
 
+The evidence below predates the 0.1.11 workflow and test changes.
 The assessment covers the changes committed in `670a375` before the
 0.1.10 version bump. The x86_64 checks use a disposable Debian 6.12.117 guest with BTF.
 The Clang 15 and second-kernel observations below predate the latest
