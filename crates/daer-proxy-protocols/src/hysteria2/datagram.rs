@@ -35,11 +35,11 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use bytes::Bytes;
 use netune::{DatagramConnector, DatagramTransport, EstablishedDatagrams, NetError};
-use netune_quic::owned::Connection as QuicConnection;
+use netune_quic::Connection as QuicConnection;
+use netune_quic::wire::varint;
 use netune_trace::TraceCollector;
 
 use crate::hysteria2::connector::{Connection, Hysteria2Connector};
-use crate::hysteria2::varint::{decode_varint_slice, encode_varint};
 
 /// The QUIC datagram frame's maximum payload, from the reference
 /// (`MaxDatagramFrameSize = 1200`).
@@ -222,17 +222,7 @@ impl Hysteria2DatagramSession {
     /// The header size one fragment of `address` carries.
     fn header_size(&self) -> usize {
         let address_len = self.authority.len();
-        4 + 2 + 1 + 1 + varint_len(address_len as u64) + address_len
-    }
-}
-
-/// The encoded length of a QUIC varint, from RFC 9000 §16.
-fn varint_len(value: u64) -> usize {
-    match value {
-        0..=63 => 1,
-        64..=16_383 => 2,
-        16_384..=1_073_741_823 => 4,
-        _ => 8,
+        4 + 2 + 1 + 1 + varint::encoded_len(address_len as u64) + address_len
     }
 }
 
@@ -308,7 +298,12 @@ impl DatagramTransport for Hysteria2DatagramSession {
                 packet.extend_from_slice(&packet_id.to_be_bytes());
                 packet.push(fragment_id);
                 packet.push(fragment_count);
-                encode_varint(self.authority.len() as u64, &mut packet);
+                varint::encode(&mut packet, self.authority.len() as u64).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("encode Hysteria 2 address length: {error}"),
+                    )
+                })?;
                 packet.extend_from_slice(self.authority.as_bytes());
                 packet.extend_from_slice(fragment);
                 self.connection
@@ -361,10 +356,9 @@ fn parse_message(datagram: &[u8]) -> Option<ReceivedFragment<'_>> {
     if fragment_count == 0 || fragment_id >= fragment_count {
         return None;
     }
-    let (address_len, consumed) = decode_varint_slice(&datagram[8..])?;
-    let address_len = usize::try_from(address_len).ok()?;
-    let payload_start = 8 + consumed + address_len;
-    if address_len == 0 || payload_start > datagram.len() {
+    let mut cursor = &datagram[8..];
+    let address_len = usize::try_from(varint::decode(&mut cursor).ok()?).ok()?;
+    if address_len == 0 || address_len > cursor.len() {
         return None;
     }
     Some(ReceivedFragment {
@@ -372,7 +366,7 @@ fn parse_message(datagram: &[u8]) -> Option<ReceivedFragment<'_>> {
         packet_id,
         fragment_id,
         fragment_count,
-        payload: &datagram[payload_start..],
+        payload: &cursor[address_len..],
     })
 }
 
@@ -438,7 +432,7 @@ mod tests {
         out.push(frag);
         out.push(count);
         let address = "example.com:80";
-        encode_varint(address.len() as u64, &mut out);
+        varint::encode(&mut out, address.len() as u64).expect("encodes varint");
         out.extend_from_slice(address.as_bytes());
         out.extend_from_slice(payload);
         out
@@ -546,9 +540,9 @@ mod tests {
         // fragmentation because the *reassembled* size is what the ceiling governs.
         assert_eq!(MAX_UDP_SIZE, 4096);
         assert_eq!(MAX_DATAGRAM_FRAME, 1200);
-        assert_eq!(varint_len(63), 1);
-        assert_eq!(varint_len(64), 2);
-        assert_eq!(varint_len(16_384), 4);
+        assert_eq!(varint::encoded_len(63), 1);
+        assert_eq!(varint::encoded_len(64), 2);
+        assert_eq!(varint::encoded_len(16_384), 4);
     }
 
     #[test]

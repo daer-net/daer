@@ -243,7 +243,8 @@ impl HttpChecker {
         url: &CheckUrl,
     ) -> Result<TimeSpan, CheckError> {
         let connector = TunnelConnector::new(established);
-        let connector = TlsRouterConnector::new(connector).with_handshake_timeout(None);
+        let connector =
+            TlsRouterConnector::platform_default(connector).with_handshake_timeout(None);
         let config = ClientConfig::default()
             .with_max_redirects(0)
             .with_h2_handshake_timeout(None);

@@ -77,12 +77,10 @@ pub struct Hysteria2Connector {
 
 /// An authenticated connection and what the server said about it.
 ///
-/// The **endpoint** is held here, not only the connection: a QUIC connection is a handle, and
-/// dropping the last reference to its endpoint closes every connection on it. That is a quiet
-/// failure — `connect` succeeds, then the first stream operation reports "closed" — so the
-/// endpoint lives exactly as long as the session does.
+/// Retains the [`QuicConnection`] handle returned by `netune-quic` so the session owns its
+/// underlying endpoint, connection state, and trace attachment for the full session lifetime.
 pub(super) struct Connection {
-    /// Kept alive for the connection's lifetime; owns the underlying QUIC endpoint.
+    /// Owns the QUIC connection and its underlying endpoint handle.
     quic: QuicConnection,
     /// Kept alive so a hop schedule stops with the session rather than running on.
     _hopper: Option<PortHopper>,
@@ -94,7 +92,7 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn transport(&self) -> &netune_quic::owned::Connection {
+    pub(super) fn transport(&self) -> &netune_quic::Connection {
         self.quic.connection()
     }
 }
@@ -460,7 +458,7 @@ impl Hysteria2Connector {
                     ),
                 )
             })?
-            .map_err(|error| ProxyProtocolError::tcp(format!("quic connection failed: {error}")))?;
+            .map_err(|error| ProxyProtocolError::from_quic_error(&error))?;
 
         let hopper = match schedule {
             Some(schedule) => {
@@ -614,7 +612,7 @@ fn parse_pin(text: &str) -> Result<[u8; 32], ProxyProtocolError> {
 
 /// Compares the peer's leaf certificate against the configured pin.
 fn verify_pin(
-    connection: &netune_quic::owned::Connection,
+    connection: &netune_quic::Connection,
     expected: &[u8; 32],
 ) -> Result<(), ProxyProtocolError> {
     use sha2::{Digest as _, Sha256};

@@ -3,14 +3,14 @@
 //! QUIC bidirectional stream wrapper implementing [`tokio::io::AsyncRead`] and
 //! [`tokio::io::AsyncWrite`].
 
-use netune_quic::owned::{RecvStream, SendStream};
+use netune_quic::{RecvStream, SendStream};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// The application-facing end of one Hysteria 2 bidirectional QUIC stream.
 ///
-/// The owned QUIC engine exposes raw `SendStream`/`RecvStream` halves rather than an
-/// `AsyncRead + AsyncWrite` adapter. Two pump tasks bridge them to a duplex pipe, which is
-/// the shape every protocol layer above (and netune's `Transport` blanket impl) expects.
+/// `netune-quic` exposes separate `SendStream`/`RecvStream` halves rather than an
+/// `AsyncRead + AsyncWrite` adapter. Two pump tasks bridge them to a duplex pipe, which
+/// directly implements `netune::Transport` and matches what every protocol layer above expects.
 /// The pump keeps one buffer per direction and never buffers a whole tunnel.
 pub type QuicBiStream = tokio::io::DuplexStream;
 

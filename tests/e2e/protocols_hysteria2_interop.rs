@@ -13,8 +13,8 @@
 use std::time::Duration;
 
 use daer_proxy_protocols::hysteria2::obfs::{Obfs, deobfuscate_salamander, obfuscate_salamander};
-use daer_proxy_protocols::hysteria2::varint::{decode_varint_slice, encode_varint};
 use daer_proxy_protocols::{DialerOptions, ProxyDialer, ProxyProtocol};
+use netune::quic::wire::varint;
 
 fn options() -> DialerOptions {
     DialerOptions::new(None, Duration::from_millis(500))
@@ -125,22 +125,19 @@ async fn hysteria2_unreachable_node_reports_connect_failure() {
 #[test]
 fn hysteria2_tcp_request_framing_varint() {
     let mut frame = Vec::new();
-    encode_varint(0x401, &mut frame);
+    varint::encode(&mut frame, 0x401).expect("encodes frame type");
     assert_eq!(frame, &[0x44, 0x01], "RFC 9000 varint 0x401 is 2 bytes");
 
     let dest = "example.com:80";
-    encode_varint(dest.len() as u64, &mut frame);
+    varint::encode(&mut frame, dest.len() as u64).expect("encodes addr len");
     frame.extend_from_slice(dest.as_bytes());
 
-    let (frame_type, consumed_1) = decode_varint_slice(&frame).expect("decodes type");
+    let mut cursor = frame.as_slice();
+    let frame_type = varint::decode(&mut cursor).expect("decodes type");
     assert_eq!(frame_type, 0x401);
-    let (addr_len, consumed_2) =
-        decode_varint_slice(&frame[consumed_1..]).expect("decodes addr len");
+    let addr_len = varint::decode(&mut cursor).expect("decodes addr len");
     assert_eq!(addr_len, dest.len() as u64);
-    assert_eq!(
-        &frame[consumed_1 + consumed_2..consumed_1 + consumed_2 + addr_len as usize],
-        dest.as_bytes()
-    );
+    assert_eq!(&cursor[..addr_len as usize], dest.as_bytes());
 }
 
 #[test]

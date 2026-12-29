@@ -62,7 +62,7 @@ Defaults for every outbound TLS leg. A node's own TLS table may override individ
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `profile` | string | unset (netune's default) | netune client TLS profile preset: `"netune-default"`, `"chrome-current"`, `"firefox-current"`, `"safari-current"`, `"codex-reqwest"`, `"codex-network-proxy"`. An unknown name is a load-time error. |
+| `profile` | string | unset (netune's default) | netune client TLS profile preset: `"netune-default"`, `"antigravity-cli-stream"`, `"antigravity-cli-unary"`, `"go-standard"`, `"chrome-current"`, `"firefox-current"`, `"safari-current"`. An unknown name is a load-time error. |
 | `fragment` | boolean | `false` | Split the ClientHello across TCP segments to defeat naive SNI filtering. |
 | `fragment-length` | string | `"50-100"` | Byte range for `fragment`. |
 | `fragment-interval` | string | `"10-20"` | Millisecond range for the delay between fragments. |

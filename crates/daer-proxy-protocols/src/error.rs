@@ -172,6 +172,7 @@ impl ProxyProtocolError {
             }
             NetError::Io(err) => Self::tcp(err.to_string()),
             NetError::Protocol(msg) | NetError::RetryableProtocol(msg) => Self::handshake(msg),
+            NetError::StreamReset { .. } => Self::handshake(error.to_string()),
             NetError::Http(err) => Self::handshake(err.to_string()),
             NetError::Security(msg) => {
                 Self::connect(DialStage::Policy, codes::RELAY_DIAL_CONNECT, msg)
@@ -192,6 +193,36 @@ impl ProxyProtocolError {
                 ),
             ),
             _ => Self::handshake(error.to_string()),
+        }
+    }
+
+    /// Translates a [`netune_quic::QuicError`] without collapsing typed DNS, TLS,
+    /// timeout, or egress confinement failures into a generic TCP error.
+    #[must_use]
+    pub fn from_quic_error(error: &netune_quic::QuicError) -> Self {
+        use netune_quic::QuicError;
+
+        match error {
+            QuicError::Dns { .. } => Self::dns(error.to_string()),
+            QuicError::Confinement(_) => Self::connect(
+                DialStage::Policy,
+                codes::RELAY_DIAL_CONNECT,
+                error.to_string(),
+            ),
+            QuicError::Timeout => Self::timeout(DialStage::Tcp, error.to_string()),
+            QuicError::Tls(_) => Self::tls(error.to_string()),
+            QuicError::Config(_)
+            | QuicError::DatagramTooLarge { .. }
+            | QuicError::DatagramsNotSupported => Self::connect(
+                DialStage::Policy,
+                codes::RELAY_DIAL_UNSUPPORTED,
+                error.to_string(),
+            ),
+            QuicError::Protocol(_) => Self::handshake(error.to_string()),
+            QuicError::Socket(_)
+            | QuicError::Connect(_)
+            | QuicError::Stream(_)
+            | QuicError::Closed(_) => Self::tcp(error.to_string()),
         }
     }
 
@@ -280,5 +311,63 @@ const fn default_code_for_stage(stage: DialStage) -> ErrorCode {
         DialStage::Tls => codes::RELAY_DIAL_TLS,
         DialStage::Handshake => codes::RELAY_DIAL_HANDSHAKE,
         DialStage::Policy => codes::RELAY_DIAL_UNSUPPORTED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_quic_error_preserves_confinement_dns_tls_timeout_and_connect_stages() {
+        let refused = netune::EgressConfinement::StrictPublic
+            .check("127.0.0.1".parse().expect("valid IP"))
+            .expect_err("loopback is refused");
+        let confinement =
+            ProxyProtocolError::from_quic_error(&netune_quic::QuicError::Confinement(refused));
+        assert_eq!(confinement.stage(), DialStage::Policy);
+        assert_eq!(confinement.code(), codes::RELAY_DIAL_CONNECT);
+        assert!(!confinement.is_timeout());
+
+        let dns = ProxyProtocolError::from_quic_error(&netune_quic::QuicError::Dns {
+            host: "hy2.example.com".to_owned(),
+            detail: "nxdomain".to_owned(),
+        });
+        assert_eq!(dns.stage(), DialStage::Dns);
+        assert_eq!(dns.code(), codes::RELAY_DIAL_CONNECT);
+
+        let tls = ProxyProtocolError::from_quic_error(&netune_quic::QuicError::Tls(
+            "bad cert".to_owned(),
+        ));
+        assert_eq!(tls.stage(), DialStage::Tls);
+        assert_eq!(tls.code(), codes::RELAY_DIAL_TLS);
+
+        let timeout = ProxyProtocolError::from_quic_error(&netune_quic::QuicError::Timeout);
+        assert!(timeout.is_timeout());
+        assert_eq!(timeout.code(), codes::RELAY_DIAL_TIMEOUT);
+
+        let config = ProxyProtocolError::from_quic_error(&netune_quic::QuicError::Config(
+            "bad port".to_owned(),
+        ));
+        assert_eq!(config.stage(), DialStage::Policy);
+        assert_eq!(config.code(), codes::RELAY_DIAL_UNSUPPORTED);
+
+        let connect = ProxyProtocolError::from_quic_error(&netune_quic::QuicError::Connect(
+            "peer closed".to_owned(),
+        ));
+        assert_eq!(connect.stage(), DialStage::Tcp);
+        assert_eq!(connect.code(), codes::RELAY_DIAL_CONNECT);
+    }
+
+    #[test]
+    fn from_net_error_maps_stream_reset_to_handshake_stage() {
+        let reset = ProxyProtocolError::from_net_error(&NetError::StreamReset {
+            stream_id: 1,
+            code: 0x1,
+            before_head: true,
+        });
+        assert_eq!(reset.stage(), DialStage::Handshake);
+        assert_eq!(reset.code(), codes::RELAY_DIAL_HANDSHAKE);
+        assert!(!reset.is_timeout());
     }
 }

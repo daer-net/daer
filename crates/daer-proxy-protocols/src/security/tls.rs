@@ -275,6 +275,13 @@ impl<C: Connector> Connector for ProfiledTlsConnector<C> {
         }
     }
 
+    fn egress_confinement(&self) -> Option<netune::EgressConfinement> {
+        match &self.mode {
+            ProfiledTlsMode::Verified(router) => router.egress_confinement(),
+            ProfiledTlsMode::Insecure(inner) => inner.egress_confinement(),
+        }
+    }
+
     async fn connect(
         &self,
         target: &Target,
@@ -310,20 +317,18 @@ impl<C: Connector> Connector for ProfiledTlsConnector<C> {
                                 .with_phase(DiagnosticPhase::Tls)
                                 .with_message(message.clone()),
                         );
-                        NetError::Connect(ConnectError::tls(&server_name, message))
+                        NetError::Connect(
+                            ConnectError::tls(server_name.clone(), message).with_source(error),
+                        )
                     })?;
 
-                let alpn = match stream.alpn() {
-                    Some(b"http/1.1") => Alpn::Http11,
-                    Some(b"h2") => Alpn::H2,
-                    _ => Alpn::Unknown,
-                };
+                let alpn = Alpn::from_name(stream.alpn());
                 let alpn_protocol = stream.alpn().map(<[u8]>::to_vec);
                 let version_code = match stream.protectors_kind() {
                     ProtectorsKind::Tls13 => 13u32,
                     ProtectorsKind::Tls12 => 12u32,
                 };
-                recorder.mark(EventKind::TlsEnd, 0, 0);
+                recorder.mark(EventKind::TlsEnd, u32::from(stream.resumed()), 0);
                 recorder.mark(EventKind::TlsInfo, u32::from(alpn.code()), version_code);
 
                 Ok(Established::new(Box::new(stream))

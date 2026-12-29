@@ -262,8 +262,10 @@ impl ObservedDialer {
 }
 
 fn finish_dial(observer: &dyn DialObserver, dial: &DialId, collector: &TraceCollector) {
-    let trace = RequestTrace::new(collector.meta(), dial.authority.as_ref(), collector.log())
-        .with_fidelity(netune_trace::Fidelity::l0());
+    let snapshot = collector.snapshot(netune_trace::Fidelity::l0());
+    let trace = RequestTrace::new(snapshot.meta, dial.authority.as_ref(), snapshot.log)
+        .with_fidelity(snapshot.fidelity)
+        .with_diagnostics(snapshot.diagnostics);
     let timings = trace_timings(&trace);
     observer.finished(dial, timings.as_ref());
 }
@@ -393,5 +395,45 @@ mod tests {
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0].0, dial);
         assert_eq!(observed[0].1.at_ns, 1234);
+    }
+
+    #[test]
+    fn finish_dial_finalizes_attached_trace_sink_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingSink(AtomicUsize);
+
+        impl TraceSink for CountingSink {
+            fn event(&self, _meta: &netune_trace::TraceMeta, _event: Event) -> netune_trace::Flow {
+                netune_trace::Flow::Continue
+            }
+
+            fn trace_finished(
+                &self,
+                _meta: &netune_trace::TraceMeta,
+                _summary: &netune_trace::TraceSummary,
+            ) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let sink = Arc::new(CountingSink(AtomicUsize::new(0)));
+        let collector = TraceCollector::start(8).with_sink(Arc::clone(&sink) as Arc<dyn TraceSink>);
+        collector.mark(EventKind::TcpStart, 0, 0);
+        collector.mark(EventKind::TcpEnd, 0, 0);
+
+        let observer = Collector::default();
+        let dial = DialId::new(daer_observe::FlowId::new(3), "n1", "example.com:443");
+        finish_dial(&observer, &dial, &collector);
+
+        assert_eq!(
+            sink.0.load(Ordering::Relaxed),
+            1,
+            "finish_dial must finalize the collector so trace_finished is delivered"
+        );
+        // Calling finish again is idempotent: trace_finished must not fire a second time.
+        collector.finish();
+        assert_eq!(sink.0.load(Ordering::Relaxed), 1);
     }
 }

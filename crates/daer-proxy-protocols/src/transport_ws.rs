@@ -80,7 +80,7 @@ impl<S: Transport + 'static> FrameIo<S> {
                 Ok(stream) => *self = Self::Idle(stream),
                 Err(error) => {
                     *self = Self::Failed;
-                    return Poll::Ready(Err(std::io::Error::other(error)));
+                    return Poll::Ready(Err(ws_io_error(error)));
                 }
             }
         }
@@ -133,9 +133,7 @@ impl<S: Transport + 'static> AsyncRead for WsByteStream<S> {
             match future.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(std::io::Error::other(format!(
-                        "WebSocket read failed: {error}"
-                    ))));
+                    return Poll::Ready(Err(ws_io_error(error)));
                 }
                 Poll::Ready(Ok(None)) => {
                     this.closed = true;
@@ -214,6 +212,14 @@ impl<S: Transport + 'static> AsyncWrite for WsByteStream<S> {
     }
 }
 
+/// Preserves OS I/O error kinds surfaced by `netune::WsStream` as `NetError::Io`.
+fn ws_io_error(error: netune::NetError) -> std::io::Error {
+    match error {
+        netune::NetError::Io(io_err) => io_err,
+        other => std::io::Error::other(other),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,7 +293,12 @@ mod tests {
             .await
             .expect("one frame accepted");
         drop(peer);
-        assert!(stream.flush().await.is_err());
+        let flush_err = stream.flush().await.expect_err("peer dropped mid-frame");
+        assert_eq!(
+            flush_err.kind(),
+            std::io::ErrorKind::BrokenPipe,
+            "post-upgrade WebSocket I/O errors must preserve their OS ErrorKind: {flush_err}"
+        );
         assert_eq!(
             stream
                 .write(b"retry")

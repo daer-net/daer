@@ -11,7 +11,6 @@ pub mod obfs;
 pub mod port_set;
 pub mod stream;
 pub mod tcp;
-pub mod varint;
 
 pub use auth::AuthOutcome;
 pub use connector::Hysteria2Connector;

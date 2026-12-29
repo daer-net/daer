@@ -2,11 +2,11 @@
 
 //! Hysteria 2 TCP stream establishment.
 
-use netune_quic::owned::{Connection, RecvStream};
+use netune_quic::wire::varint;
+use netune_quic::{Connection, RecvStream};
 
 use crate::error::ProxyProtocolError;
 use crate::hysteria2::stream::{QuicBiStream, wrap};
-use crate::hysteria2::varint::encode_varint;
 
 /// Frame type for TCP request in Hysteria 2.
 pub const FRAME_TYPE_TCP_REQUEST: u64 = 0x401;
@@ -23,16 +23,19 @@ pub async fn open_tcp_stream(
 
     // Frame type 0x401
     let mut req = Vec::with_capacity(64);
-    encode_varint(FRAME_TYPE_TCP_REQUEST, &mut req);
+    varint::encode(&mut req, FRAME_TYPE_TCP_REQUEST)
+        .map_err(|e| ProxyProtocolError::handshake(format!("encode hysteria2 frame type: {e}")))?;
 
     // Destination address: varint len + bytes
     let addr_bytes = authority.as_bytes();
-    encode_varint(addr_bytes.len() as u64, &mut req);
+    varint::encode(&mut req, addr_bytes.len() as u64)
+        .map_err(|e| ProxyProtocolError::handshake(format!("encode hysteria2 addr len: {e}")))?;
     req.extend_from_slice(addr_bytes);
 
     // Random padding: varint len + bytes
     let pad_len = fastrand::u8(..32) as usize;
-    encode_varint(pad_len as u64, &mut req);
+    varint::encode(&mut req, pad_len as u64)
+        .map_err(|e| ProxyProtocolError::handshake(format!("encode hysteria2 pad len: {e}")))?;
     req.resize(req.len() + pad_len, 0);
 
     send.write_all(&req)
@@ -101,35 +104,13 @@ async fn read_exact(recv: &mut RecvStream, buffer: &mut [u8]) -> std::io::Result
 
 /// Reads one QUIC variable-length integer from a receive stream (RFC 9000 §16).
 async fn read_varint(recv: &mut RecvStream) -> std::io::Result<u64> {
-    let mut first = [0u8; 1];
-    read_exact(recv, &mut first).await?;
-    let prefix = first[0] >> 6;
-    let initial = u64::from(first[0] & 0x3f);
-    match prefix {
-        0 => Ok(initial),
-        1 => {
-            let mut rest = [0u8; 1];
-            read_exact(recv, &mut rest).await?;
-            Ok((initial << 8) | u64::from(rest[0]))
-        }
-        2 => {
-            let mut rest = [0u8; 3];
-            read_exact(recv, &mut rest).await?;
-            let mut value = initial;
-            for byte in rest {
-                value = (value << 8) | u64::from(byte);
-            }
-            Ok(value)
-        }
-        3 => {
-            let mut rest = [0u8; 7];
-            read_exact(recv, &mut rest).await?;
-            let mut value = initial;
-            for byte in rest {
-                value = (value << 8) | u64::from(byte);
-            }
-            Ok(value)
-        }
-        _ => unreachable!(),
+    let mut buf = [0u8; 8];
+    read_exact(recv, &mut buf[..1]).await?;
+    let len = 1usize << (buf[0] >> 6);
+    if len > 1 {
+        read_exact(recv, &mut buf[1..len]).await?;
     }
+    let mut cursor = &buf[..len];
+    varint::decode(&mut cursor)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }

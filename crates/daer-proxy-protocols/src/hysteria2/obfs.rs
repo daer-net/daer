@@ -339,7 +339,7 @@ fn gecko_encode(password: &[u8], payload: &[u8], min: u16, max: u16) -> Vec<u8> 
 fn gecko_decode(password: &[u8], datagram: &[u8]) -> Option<Vec<u8>> {
     let plain = deobfuscate_salamander(password, datagram)?;
     if plain.first().is_none_or(|byte| byte & 0x80 == 0) {
-        // A short header or a stray packet: hand it back as-is for Quinn to judge.
+        // A short header or a stray packet: hand it back as-is for the QUIC engine to judge.
         return Some(plain);
     }
     if plain.len() < GECKO_HEADER_LEN {

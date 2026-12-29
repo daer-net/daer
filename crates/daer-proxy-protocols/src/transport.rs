@@ -243,7 +243,7 @@ where
     Ok(WsByteStream::new(WsStream::new(
         stream,
         residual,
-        Some(recorder.clone()),
+        recorder.is_enabled().then(|| recorder.clone()),
         WsLimits::default(),
     )))
 }

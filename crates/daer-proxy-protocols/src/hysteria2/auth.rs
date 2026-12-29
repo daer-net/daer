@@ -29,6 +29,7 @@
 //! needs to pin a window at all.
 
 use netune_http3::H3Client;
+use netune_quic::Connection as QuicConnection;
 use netune_trace::TraceCollector;
 
 use crate::error::ProxyProtocolError;
@@ -53,7 +54,7 @@ pub struct AuthOutcome {
 /// driver reads QUIC datagrams as HTTP/3 frames. Hysteria uses the raw QUIC
 /// datagram queue after authentication, so the driver must retire here.
 pub async fn authenticate(
-    conn: &netune_quic::owned::Connection,
+    conn: &QuicConnection,
     password: &str,
     rx_bps: u64,
     collector: &TraceCollector,
