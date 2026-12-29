@@ -81,9 +81,11 @@ each event's severity, required fields, counter and remediation; `cargo xtask ev
 generates the Rust enum and reference and fails on drift or a raw `tracing` call.
 
 The daemon consumes the datapath's `bpf_stats_map` and `event_ringbuf` and writes a
-JSON event stream. The read-only `/run/daer/control.sock` serves the latest in-memory
-snapshot even if writing the fallback file `/run/daer/state.json` fails. `daer status` is the read-only inspector; a panic or `SIGUSR1`
-writes a redacted incident bundle (ADR-0040, ADR-0041).
+JSON event stream. The unified local NDJSON v1 IPC plane (`daer-ipc`, ADR-0068) serves
+read-only monitoring and streams over `/run/daer/status.sock` and full monitoring plus
+audited control over `/run/daer/admin.sock`, even if writing the crash-fallback file
+`/run/daer/state.json` fails. `daer status` is the read-only inspector; a panic or `SIGUSR1`
+writes a redacted incident bundle (ADR-0040, ADR-0041, ADR-0068).
 
 ---
 

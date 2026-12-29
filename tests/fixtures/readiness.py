@@ -23,14 +23,15 @@ with socket.socket(socket.AF_UNIX) as client:
         client.connect("/run/daer/" + sys.argv[1])
     except PermissionError:
         sys.exit(77)
-    client.sendall(b'{"command":"view"}')
-    if not json.load(client.makefile("rb"))["ok"]:
+    client.sendall(b'{"v":1,"method":"elections.list"}\\n')
+    reply = json.loads(client.makefile("rb").readline())
+    if not reply.get("ok"):
         sys.exit(1)
 """
     for name, groups, expected in (
         ("admin.sock", [0], 0),
         ("admin.sock", [], 77),
-        ("control.sock", [0], 77),
+        ("status.sock", [0], 77),
     ):
         result = subprocess.run(
             [sys.executable, "-c", probe, name],

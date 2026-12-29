@@ -89,11 +89,13 @@ impl RelayOptions {
     }
 }
 
+type PeerTable = Mutex<HashMap<SessionKey, Arc<Peer>>>;
+
 /// What a datagram relay did.
 ///
 /// Shared with the caller rather than returned, because the relay runs until its
 /// ingress is closed and its counters must be readable while it is still live.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct DatagramStats {
     to_upstream: AtomicU64,
     to_client: AtomicU64,
@@ -109,9 +111,56 @@ pub struct DatagramStats {
     reject_failed: AtomicU64,
     dropped_failed: AtomicU64,
     sessions_opened: AtomicU64,
+    /// Weak reference to the live peer session table so control operations can cleanly
+    /// evict sessions by `FlowId` without coupling the relay to routing concepts.
+    peers: std::sync::Mutex<std::sync::Weak<PeerTable>>,
+}
+
+impl std::fmt::Debug for DatagramStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatagramStats")
+            .field("active_sessions", &self.active_sessions)
+            .field("sessions_opened", &self.sessions_opened)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DatagramStats {
+    /// Cleanly evicts one active UDP session by `flow_id`, aborting its reply pump.
+    pub async fn close_session(&self, flow_id: daer_observe::FlowId) -> bool {
+        self.close_sessions(&[flow_id]).await > 0
+    }
+
+    /// Cleanly evicts every active UDP session matching `flow_ids`.
+    pub async fn close_sessions(&self, flow_ids: &[daer_observe::FlowId]) -> usize {
+        if flow_ids.is_empty() {
+            return 0;
+        }
+        let table = self
+            .peers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade();
+        let Some(table) = table else {
+            return 0;
+        };
+        let removed: Vec<Arc<Peer>> = {
+            let mut guard = table.lock().await;
+            let keys: Vec<SessionKey> = guard
+                .iter()
+                .filter(|(_, peer)| flow_ids.contains(&peer.flow_id))
+                .map(|(key, _)| *key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| guard.remove(&key))
+                .collect()
+        };
+        let count = removed.len();
+        // Drop removed peers outside the table mutex so reply-pump aborts and transport
+        // drop guards never contend with the receive loop.
+        drop(removed);
+        count
+    }
     /// Worker slots include local replies and sends, independent of session count.
     #[must_use]
     pub fn workers(&self) -> daer_observe::capacity::Occupancy {
@@ -477,6 +526,10 @@ pub async fn serve_datagrams(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), RelayError> {
     let peers: Arc<Mutex<HashMap<SessionKey, Arc<Peer>>>> = Arc::new(Mutex::new(HashMap::new()));
+    *stats
+        .peers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Arc::downgrade(&peers);
     let negative_refusals = Arc::new(Mutex::new(NegativeRefusalCache::default()));
     let mut workers = tokio::task::JoinSet::new();
     let _ = stats.session_limit.set(options.max_sessions);

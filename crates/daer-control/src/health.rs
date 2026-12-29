@@ -645,6 +645,111 @@ pub fn unresolvable(target: &ProbeTarget) -> ProbeFailure {
     ProbeFailure::MissingAddress(target.name.clone())
 }
 
+/// Outcome of probing one candidate during an on-demand election probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeProbeResult {
+    pub node: String,
+    pub alive: bool,
+    pub latency_us: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// Aggregated result of an on-demand, config-scoped election probe (ADR-0068).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElectionProbeReport {
+    pub election: String,
+    pub mode: ProbeMode,
+    pub results: Vec<NodeProbeResult>,
+}
+
+/// Runs an on-demand probe for one config-declared election (or one candidate within it)
+/// using the daemon's own `SO_MARK` (`[INV-MARK-01]`), records results directly into
+/// `router`, and returns the ordered per-candidate outcomes.
+///
+/// # Errors
+///
+/// Returns a message when `election` is unknown or `node` is not one of its candidates.
+pub async fn probe_election_now(
+    router: Arc<Router>,
+    ids: Arc<daer_observe::Ids>,
+    election: &str,
+    node: Option<&str>,
+) -> Result<ElectionProbeReport, String> {
+    let (settings, rows) = router.probe_targets_for_election(election, node)?;
+    let scheduler = Scheduler::new_with_ids(Arc::clone(&router), Duration::from_secs(1), ids);
+    let mut order = Vec::with_capacity(rows.len());
+    let mut futures = Vec::with_capacity(rows.len());
+
+    for row in rows {
+        order.push(row.name.clone());
+        let target = ProbeTarget {
+            election: election.to_owned(),
+            dialer: row.dialer,
+            name: row.name.clone(),
+            address: row.address,
+            udp: row.udp,
+            node: row.node,
+            probe: row.probe,
+        };
+        if !target.probe.mode.eq(&ProbeMode::Url)
+            && target.address.is_none()
+            && target.node.detour().is_none()
+        {
+            let failure = unresolvable(&target);
+            let result = ProbeResult {
+                target,
+                latency: None,
+                failure: Some(failure),
+            };
+            futures.push(Box::pin(async move { result })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = ProbeResult> + Send + '_>,
+                >);
+        } else {
+            let sched = &scheduler;
+            futures.push(Box::pin(async move { sched.probe(&target).await }));
+        }
+    }
+
+    let mut by_name = std::collections::HashMap::with_capacity(order.len());
+    while !futures.is_empty() {
+        let result = std::future::poll_fn(|cx| {
+            for (index, fut) in futures.iter_mut().enumerate() {
+                if let std::task::Poll::Ready(done) = fut.as_mut().poll(cx) {
+                    drop(futures.swap_remove(index));
+                    return std::task::Poll::Ready(done);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        let _ = scheduler.record(&result).await;
+        let alive = result.is_alive();
+        let latency_us = result
+            .latency
+            .and_then(|span| u64::try_from(span.as_nanos() / 1_000).ok());
+        by_name.insert(
+            result.target.name.clone(),
+            NodeProbeResult {
+                node: result.target.name,
+                alive,
+                latency_us,
+                error: result.failure.map(|f| f.to_string()),
+            },
+        );
+    }
+
+    let results = order
+        .into_iter()
+        .filter_map(|name| by_name.remove(&name))
+        .collect();
+    Ok(ElectionProbeReport {
+        election: election.to_owned(),
+        mode: settings.mode,
+        results,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

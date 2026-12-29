@@ -34,6 +34,7 @@
 mod control;
 mod dns;
 mod incident;
+mod ipc;
 mod local_rpc;
 mod preflight;
 mod private_fs;
@@ -212,8 +213,9 @@ enum Command {
     },
     /// Read the running daemon's snapshot without changing anything.
     ///
-    /// Reads `/run/daer/control.sock`; when the daemon is not reachable it falls back to the
-    /// last `/run/daer/state.json` and says so. This is the first command in an incident
+    /// Reads `/run/daer/status.sock` (or `/run/daer/admin.sock` for delegated admin-group
+    /// operators); when the daemon is not reachable it falls back to the last
+    /// `/run/daer/state.json` and says so. This is the first command in an incident
     /// runbook: it answers "what does the daemon believe right now" without a packet capture
     /// or a debug log level.
     Status {
@@ -438,6 +440,11 @@ fn init_bootstrap_logging(json_stream: bool) {
         return;
     }
     let _ = crate::private_fs::ensure_dir(Path::new("/run/daer"));
+    let ipc_tap = tracing_subscriber::fmt::layer()
+        .json()
+        .with_target(true)
+        .with_writer(ipc::events::global_bus().make_writer());
+    let subscriber = subscriber.with(ipc_tap);
     match crate::private_fs::EventLog::create(
         Path::new(crate::incident::EVENT_LOG_PATH),
         16 * 1024 * 1024,
@@ -968,13 +975,13 @@ pub(crate) fn resolve_config(explicit: Option<PathBuf>) -> anyhow::Result<PathBu
     Err(MissingConfigError.into())
 }
 
-struct RouteFlow {
-    source: SocketAddr,
-    destination: SocketAddr,
-    domain: Option<String>,
+pub(crate) struct RouteFlow {
+    pub(crate) source: SocketAddr,
+    pub(crate) destination: SocketAddr,
+    pub(crate) domain: Option<String>,
 }
 
-fn parse_route_target(
+pub(crate) fn parse_route_target(
     target: &str,
     second_arg: Option<&str>,
     explicit_source: Option<SocketAddr>,

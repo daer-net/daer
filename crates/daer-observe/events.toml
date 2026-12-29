@@ -1263,3 +1263,55 @@ fields = ["session_id", "limit"]
 counter = "flow.hysteria_reply_queue_full"
 rate = "flow.hysteria_reply_queue_full"
 remediation = "Check whether the local client is draining UDP replies and inspect the relay load."
+
+# ---------------------------------------------------------------------------
+# Unified local IPC (ADR-0068)
+# ---------------------------------------------------------------------------
+
+[[events]]
+name = "FlowClosedByControl"
+code = "flow.closed_by_control"
+level = "debug"
+message = "flow closed by administrative control"
+fields = ["flow_id"]
+
+[[events]]
+name = "IpcFlowsClosed"
+code = "ipc.flows_closed"
+level = "info"
+message = "active flows closed via admin socket"
+fields = ["closed", "peer_uid", "peer_pid", "selector"]
+
+[[events]]
+name = "IpcElectionProbed"
+code = "ipc.election_probed"
+level = "info"
+message = "election probed via admin socket"
+fields = ["election", "probed", "alive", "peer_uid", "peer_pid"]
+
+[[events]]
+name = "IpcReloadRequested"
+code = "ipc.reload_requested"
+level = "info"
+message = "daemon reload requested via admin socket"
+fields = ["scope", "peer_uid", "peer_pid"]
+
+[[events]]
+name = "IpcWriteRejected"
+code = "ipc.write_rejected"
+level = "warn"
+message = "mutating IPC method rejected on read-only socket"
+fields = ["endpoint", "method", "peer_uid", "peer_pid"]
+counter = "ipc.write_rejected"
+rate = "ipc.write_rejected"
+remediation = "Send mutating commands to /run/daer/admin.sock; /run/daer/status.sock is read-only."
+
+[[events]]
+name = "IpcStreamDropped"
+code = "ipc.stream_dropped"
+level = "warn"
+message = "IPC streaming subscriber disconnected"
+fields = ["endpoint", "topic", "reason"]
+counter = "ipc.stream_dropped"
+rate = "ipc.stream_dropped"
+remediation = "Ensure IPC streaming consumers read NDJSON frames promptly without stalling."

@@ -21,8 +21,10 @@ daer-control.workspace = true
 daer-dns.workspace = true
 daer-config = { workspace = true, features = ["schema"] }
 daer-ebpf.workspace = true
+daer-ipc.workspace = true
 daer-observe.workspace = true
 daer-outbound.workspace = true
+daer-relay.workspace = true
 daer-routing.workspace = true
 libc.workspace = true
 netune.workspace = true

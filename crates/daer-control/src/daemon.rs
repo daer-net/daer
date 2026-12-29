@@ -37,7 +37,8 @@ use daer_relay::{
 };
 
 use crate::decide::{CompiledRouting, Router, RouterOptions};
-use crate::generation::{Generations, ReloadError};
+use crate::flows::ActiveFlowRegistry;
+use crate::generation::{Generations, ReloadError, ReloadReport};
 
 /// What the datapath needs to know about this run.
 ///
@@ -162,6 +163,8 @@ pub struct Daemon {
     pub ids: Arc<daer_observe::Ids>,
     /// Live flows, owned apart from the accept loop.
     pub supervisor: Supervisor,
+    /// Active TCP flows and UDP sessions with routing metadata, shared across reloads.
+    pub flows: Arc<ActiveFlowRegistry>,
     /// What the datapath could or could not do.
     pub datapath: DatapathStatus,
     /// The relay's counters, when the datagram half is running.
@@ -417,8 +420,13 @@ impl Daemon {
         ingress: Option<crate::netns::PreparedIngress>,
     ) -> Result<Self, BindError> {
         let bound = BoundListeners::bind(ingress, options.so_mark)?;
-        let generations = Generations::new(config, options).map_err(BindError::Config)?;
-        Ok(Self::from_bound_generations(bound, generations))
+        let flows = options
+            .flow_registry
+            .clone()
+            .unwrap_or_else(|| Arc::new(ActiveFlowRegistry::new()));
+        let options = options.clone().with_flow_registry(Some(Arc::clone(&flows)));
+        let generations = Generations::new(config, &options).map_err(BindError::Config)?;
+        Ok(Self::from_bound_generations(bound, generations, flows))
     }
 
     /// Builds `gen1` from pre-compiled routing rules and attaches it to already-bound
@@ -433,23 +441,56 @@ impl Daemon {
         compiled: CompiledRouting,
         options: &RouterOptions,
     ) -> Result<Self, BindError> {
-        let generations =
-            Generations::new_from_compiled(config, compiled, options).map_err(BindError::Config)?;
-        Ok(Self::from_bound_generations(bound, generations))
+        let flows = options
+            .flow_registry
+            .clone()
+            .unwrap_or_else(|| Arc::new(ActiveFlowRegistry::new()));
+        let options = options.clone().with_flow_registry(Some(Arc::clone(&flows)));
+        let generations = Generations::new_from_compiled(config, compiled, &options)
+            .map_err(BindError::Config)?;
+        Ok(Self::from_bound_generations(bound, generations, flows))
     }
 
-    fn from_bound_generations(bound: BoundListeners, generations: Generations) -> Self {
+    fn from_bound_generations(
+        bound: BoundListeners,
+        generations: Generations,
+        flows: Arc<ActiveFlowRegistry>,
+    ) -> Self {
         Self {
             listener: bound.listener,
             port: bound.port,
             generations: Arc::new(generations),
             ids: bound.ids,
             supervisor: Supervisor::new(),
+            flows,
             datapath: DatapathStatus::default(),
             datagrams: bound.datagrams,
             datagram_stats: bound.datagram_stats,
             ingress: bound.ingress,
         }
+    }
+
+    /// Shared live-flow registry owned by this daemon.
+    #[must_use]
+    pub fn flow_registry(&self) -> Arc<ActiveFlowRegistry> {
+        Arc::clone(&self.flows)
+    }
+
+    /// Cleanly closes active TCP flows and UDP sessions matching the selector.
+    pub async fn close_flows(
+        &self,
+        flow_id: Option<daer_observe::FlowId>,
+        election: Option<&str>,
+        node: Option<&str>,
+        all: bool,
+    ) -> usize {
+        let (tcp_ids, udp_ids) = self.flows.matching_ids(flow_id, election, node, all);
+        let tcp_closed = self.supervisor.close_flows(&tcp_ids);
+        let udp_closed = match &self.datagram_stats {
+            Some(stats) => stats.close_sessions(&udp_ids).await,
+            None => 0,
+        };
+        tcp_closed + udp_closed
     }
 
     /// The current generation, pinned into an `Arc`.
@@ -576,7 +617,27 @@ impl Daemon {
     ///
     /// Returns [`ReloadError`], which names the generation that is still serving.
     pub fn reload(&self, config: &Config, options: &RouterOptions) -> Result<(), ReloadError> {
-        self.generations.reload(config, options).map(|_| ())
+        self.reload_report(config, options).map(|_| ())
+    }
+
+    /// Rebuilds the configuration, publishes it atomically, and returns the structured
+    /// [`ReloadReport`].
+    ///
+    /// Always threads this daemon's shared [`ActiveFlowRegistry`] into the new generation so
+    /// flows survive reloads cleanly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReloadError`], which names the generation that is still serving.
+    pub fn reload_report(
+        &self,
+        config: &Config,
+        options: &RouterOptions,
+    ) -> Result<ReloadReport, ReloadError> {
+        let options = options
+            .clone()
+            .with_flow_registry(Some(Arc::clone(&self.flows)));
+        self.generations.reload(config, &options)
     }
 }
 

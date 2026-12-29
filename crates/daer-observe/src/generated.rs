@@ -297,6 +297,18 @@ pub enum EventCode {
     LocalRpcFailed,
     /// `flow.hysteria_reply_queue_full` — Hysteria 2 UDP reply queue full
     HysteriaReplyQueueFull,
+    /// `flow.closed_by_control` — flow closed by administrative control
+    FlowClosedByControl,
+    /// `ipc.flows_closed` — active flows closed via admin socket
+    IpcFlowsClosed,
+    /// `ipc.election_probed` — election probed via admin socket
+    IpcElectionProbed,
+    /// `ipc.reload_requested` — daemon reload requested via admin socket
+    IpcReloadRequested,
+    /// `ipc.write_rejected` — mutating IPC method rejected on read-only socket
+    IpcWriteRejected,
+    /// `ipc.stream_dropped` — IPC streaming subscriber disconnected
+    IpcStreamDropped,
 }
 
 impl EventCode {
@@ -447,6 +459,12 @@ impl EventCode {
         Self::LocalRpcTimeout,
         Self::LocalRpcFailed,
         Self::HysteriaReplyQueueFull,
+        Self::FlowClosedByControl,
+        Self::IpcFlowsClosed,
+        Self::IpcElectionProbed,
+        Self::IpcReloadRequested,
+        Self::IpcWriteRejected,
+        Self::IpcStreamDropped,
     ];
 
     /// The stable dotted code.
@@ -598,6 +616,12 @@ impl EventCode {
             Self::LocalRpcTimeout => "daemon.local_rpc_timeout",
             Self::LocalRpcFailed => "daemon.local_rpc_failed",
             Self::HysteriaReplyQueueFull => "flow.hysteria_reply_queue_full",
+            Self::FlowClosedByControl => "flow.closed_by_control",
+            Self::IpcFlowsClosed => "ipc.flows_closed",
+            Self::IpcElectionProbed => "ipc.election_probed",
+            Self::IpcReloadRequested => "ipc.reload_requested",
+            Self::IpcWriteRejected => "ipc.write_rejected",
+            Self::IpcStreamDropped => "ipc.stream_dropped",
         }
     }
 
@@ -750,6 +774,12 @@ impl EventCode {
             Self::LocalRpcTimeout => Severity::Warn,
             Self::LocalRpcFailed => Severity::Warn,
             Self::HysteriaReplyQueueFull => Severity::Warn,
+            Self::FlowClosedByControl => Severity::Debug,
+            Self::IpcFlowsClosed => Severity::Info,
+            Self::IpcElectionProbed => Severity::Info,
+            Self::IpcReloadRequested => Severity::Info,
+            Self::IpcWriteRejected => Severity::Warn,
+            Self::IpcStreamDropped => Severity::Warn,
         }
     }
 
@@ -902,6 +932,12 @@ impl EventCode {
             Self::LocalRpcTimeout => "local request timed out",
             Self::LocalRpcFailed => "local socket service failed",
             Self::HysteriaReplyQueueFull => "Hysteria 2 UDP reply queue full",
+            Self::FlowClosedByControl => "flow closed by administrative control",
+            Self::IpcFlowsClosed => "active flows closed via admin socket",
+            Self::IpcElectionProbed => "election probed via admin socket",
+            Self::IpcReloadRequested => "daemon reload requested via admin socket",
+            Self::IpcWriteRejected => "mutating IPC method rejected on read-only socket",
+            Self::IpcStreamDropped => "IPC streaming subscriber disconnected",
         }
     }
 
@@ -1054,6 +1090,12 @@ impl EventCode {
             Self::LocalRpcTimeout => Some("Check for local clients that do not send a complete request or consume a response."),
             Self::LocalRpcFailed => Some("Check local socket permissions, descriptor use and request task failures."),
             Self::HysteriaReplyQueueFull => Some("Check whether the local client is draining UDP replies and inspect the relay load."),
+            Self::FlowClosedByControl => None,
+            Self::IpcFlowsClosed => None,
+            Self::IpcElectionProbed => None,
+            Self::IpcReloadRequested => None,
+            Self::IpcWriteRejected => Some("Send mutating commands to /run/daer/admin.sock; /run/daer/status.sock is read-only."),
+            Self::IpcStreamDropped => Some("Ensure IPC streaming consumers read NDJSON frames promptly without stalling."),
         }
     }
 
@@ -1206,6 +1248,12 @@ impl EventCode {
             Self::LocalRpcTimeout => Some("daemon.local_rpc_timeout"),
             Self::LocalRpcFailed => Some("daemon.local_rpc_failed"),
             Self::HysteriaReplyQueueFull => Some("flow.hysteria_reply_queue_full"),
+            Self::FlowClosedByControl => None,
+            Self::IpcFlowsClosed => None,
+            Self::IpcElectionProbed => None,
+            Self::IpcReloadRequested => None,
+            Self::IpcWriteRejected => Some("ipc.write_rejected"),
+            Self::IpcStreamDropped => Some("ipc.stream_dropped"),
         }
     }
 
@@ -1358,6 +1406,12 @@ impl EventCode {
             Self::LocalRpcTimeout => Some("daemon.local_rpc_timeout"),
             Self::LocalRpcFailed => Some("daemon.local_rpc_failed"),
             Self::HysteriaReplyQueueFull => Some("flow.hysteria_reply_queue_full"),
+            Self::FlowClosedByControl => None,
+            Self::IpcFlowsClosed => None,
+            Self::IpcElectionProbed => None,
+            Self::IpcReloadRequested => None,
+            Self::IpcWriteRejected => Some("ipc.write_rejected"),
+            Self::IpcStreamDropped => Some("ipc.stream_dropped"),
         }
     }
 
@@ -1510,6 +1564,12 @@ impl EventCode {
             Self::LocalRpcTimeout => &["endpoint"],
             Self::LocalRpcFailed => &["endpoint", "error"],
             Self::HysteriaReplyQueueFull => &["session_id", "limit"],
+            Self::FlowClosedByControl => &["flow_id"],
+            Self::IpcFlowsClosed => &["closed", "peer_uid", "peer_pid", "selector"],
+            Self::IpcElectionProbed => &["election", "probed", "alive", "peer_uid", "peer_pid"],
+            Self::IpcReloadRequested => &["scope", "peer_uid", "peer_pid"],
+            Self::IpcWriteRejected => &["endpoint", "method", "peer_uid", "peer_pid"],
+            Self::IpcStreamDropped => &["endpoint", "topic", "reason"],
         }
     }
 }
@@ -1674,5 +1734,11 @@ pub const SPECS: &[EventSpec] = &[
     EventSpec { code: EventCode::LocalRpcTimeout, name: "LocalRpcTimeout", level: EventCode::LocalRpcTimeout.level(), message: EventCode::LocalRpcTimeout.message(), fields: &["endpoint"], counter: EventCode::LocalRpcTimeout.counter(), rate: EventCode::LocalRpcTimeout.rate_limit(), remediation: EventCode::LocalRpcTimeout.remediation() },
     EventSpec { code: EventCode::LocalRpcFailed, name: "LocalRpcFailed", level: EventCode::LocalRpcFailed.level(), message: EventCode::LocalRpcFailed.message(), fields: &["endpoint", "error"], counter: EventCode::LocalRpcFailed.counter(), rate: EventCode::LocalRpcFailed.rate_limit(), remediation: EventCode::LocalRpcFailed.remediation() },
     EventSpec { code: EventCode::HysteriaReplyQueueFull, name: "HysteriaReplyQueueFull", level: EventCode::HysteriaReplyQueueFull.level(), message: EventCode::HysteriaReplyQueueFull.message(), fields: &["session_id", "limit"], counter: EventCode::HysteriaReplyQueueFull.counter(), rate: EventCode::HysteriaReplyQueueFull.rate_limit(), remediation: EventCode::HysteriaReplyQueueFull.remediation() },
+    EventSpec { code: EventCode::FlowClosedByControl, name: "FlowClosedByControl", level: EventCode::FlowClosedByControl.level(), message: EventCode::FlowClosedByControl.message(), fields: &["flow_id"], counter: EventCode::FlowClosedByControl.counter(), rate: EventCode::FlowClosedByControl.rate_limit(), remediation: EventCode::FlowClosedByControl.remediation() },
+    EventSpec { code: EventCode::IpcFlowsClosed, name: "IpcFlowsClosed", level: EventCode::IpcFlowsClosed.level(), message: EventCode::IpcFlowsClosed.message(), fields: &["closed", "peer_uid", "peer_pid", "selector"], counter: EventCode::IpcFlowsClosed.counter(), rate: EventCode::IpcFlowsClosed.rate_limit(), remediation: EventCode::IpcFlowsClosed.remediation() },
+    EventSpec { code: EventCode::IpcElectionProbed, name: "IpcElectionProbed", level: EventCode::IpcElectionProbed.level(), message: EventCode::IpcElectionProbed.message(), fields: &["election", "probed", "alive", "peer_uid", "peer_pid"], counter: EventCode::IpcElectionProbed.counter(), rate: EventCode::IpcElectionProbed.rate_limit(), remediation: EventCode::IpcElectionProbed.remediation() },
+    EventSpec { code: EventCode::IpcReloadRequested, name: "IpcReloadRequested", level: EventCode::IpcReloadRequested.level(), message: EventCode::IpcReloadRequested.message(), fields: &["scope", "peer_uid", "peer_pid"], counter: EventCode::IpcReloadRequested.counter(), rate: EventCode::IpcReloadRequested.rate_limit(), remediation: EventCode::IpcReloadRequested.remediation() },
+    EventSpec { code: EventCode::IpcWriteRejected, name: "IpcWriteRejected", level: EventCode::IpcWriteRejected.level(), message: EventCode::IpcWriteRejected.message(), fields: &["endpoint", "method", "peer_uid", "peer_pid"], counter: EventCode::IpcWriteRejected.counter(), rate: EventCode::IpcWriteRejected.rate_limit(), remediation: EventCode::IpcWriteRejected.remediation() },
+    EventSpec { code: EventCode::IpcStreamDropped, name: "IpcStreamDropped", level: EventCode::IpcStreamDropped.level(), message: EventCode::IpcStreamDropped.message(), fields: &["endpoint", "topic", "reason"], counter: EventCode::IpcStreamDropped.counter(), rate: EventCode::IpcStreamDropped.rate_limit(), remediation: EventCode::IpcStreamDropped.remediation() },
 ];
 

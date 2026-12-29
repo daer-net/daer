@@ -1,27 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `daer status`: the read-only runtime inspector (ADR-0041).
+//! `daer status`: the read-only runtime inspector (ADR-0041, ADR-0068).
 //!
-//! The daemon owns the snapshot; this module is a client. It never writes configuration,
-//! kernel state or a signal. The transport order is deliberate:
+//! The daemon serves the unified NDJSON v1 IPC contract over `/run/daer/status.sock`
+//! (read-only) and `/run/daer/admin.sock` (read+write). The transport order is deliberate:
 //!
-//! 1. `/run/daer/control.sock` — the live snapshot;
+//! 1. `/run/daer/status.sock` (or `/run/daer/admin.sock` for delegated `DAER_ADMIN_GROUP`
+//!    operators without root) — live snapshot assembled from in-memory atomics;
 //! 2. `/run/daer/state.json` — the last written snapshot, used when the daemon is gone.
-//!
-//! A status command that cannot tell a live answer from a stale file is worse than no status
-//! command, so the source and age are printed in both modes.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
+use daer_ipc::{Method, NodesListParams, Request, StatusSnapshot};
 
 use crate::table::{Align, Style, Table};
 
 /// The daemon's read-only Unix socket.
-pub const SOCKET_PATH: &str = "/run/daer/control.sock";
+pub const SOCKET_PATH: &str = daer_ipc::STATUS_SOCKET_PATH;
 
 /// The last snapshot, written atomically by the daemon.
-pub const STATE_PATH: &str = "/run/daer/state.json";
+pub const STATE_PATH: &str = daer_ipc::STATE_FILE_PATH;
 
 /// What `daer status` was asked to produce.
 #[derive(Debug, Clone)]
@@ -45,17 +44,17 @@ struct Snapshot {
     source: Source,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Source {
-    Socket,
+    Socket(PathBuf),
     File,
 }
 
 impl Source {
-    const fn describe(self) -> &'static str {
+    fn describe(&self) -> String {
         match self {
-            Self::Socket => "live (/run/daer/control.sock)",
-            Self::File => "file (/run/daer/state.json; the daemon may not be running)",
+            Self::Socket(path) => format!("live ({})", path.display()),
+            Self::File => format!("file ({STATE_PATH}; the daemon may not be running)"),
         }
     }
 }
@@ -75,8 +74,8 @@ pub async fn run(options: StatusOptions) -> anyhow::Result<()> {
         return print_view(view, options.sub.as_deref(), options.json).await;
     }
     let mut snapshot = read_snapshot().await?;
-    let source = match snapshot.source {
-        Source::Socket => "socket",
+    let source = match &snapshot.source {
+        Source::Socket(_) => "socket",
         Source::File => "file",
     };
     let age = snapshot
@@ -124,23 +123,23 @@ pub(crate) fn state_path() -> PathBuf {
     std::env::var_os("DAER_STATUS_STATE").map_or_else(|| PathBuf::from(STATE_PATH), PathBuf::from)
 }
 
-/// The socket path, with a test-only override.
-fn socket_path() -> PathBuf {
-    std::env::var_os("DAER_STATUS_SOCKET").map_or_else(|| PathBuf::from(SOCKET_PATH), PathBuf::from)
-}
-
 async fn read_snapshot() -> anyhow::Result<Snapshot> {
-    match read_socket().await {
-        Ok(value) => Ok(Snapshot {
-            value,
-            source: Source::Socket,
-        }),
+    let request = Request::new(Method::StatusSnapshot);
+    match crate::ipc::client::call_read::<StatusSnapshot>(&request).await {
+        Ok((socket_used, snapshot)) => {
+            let value =
+                serde_json::to_value(&snapshot).context("cannot encode runtime status snapshot")?;
+            Ok(Snapshot {
+                value,
+                source: Source::Socket(socket_used),
+            })
+        }
         Err(socket_error) => {
             let text = std::fs::read_to_string(state_path()).with_context(|| {
                 format!(
                     "the daemon did not answer on {} ({socket_error}) and {} is unreadable; \
                      is `daer run` running?",
-                    socket_path().display(),
+                    crate::ipc::status_socket_path().display(),
                     state_path().display()
                 )
             })?;
@@ -154,23 +153,6 @@ async fn read_snapshot() -> anyhow::Result<Snapshot> {
     }
 }
 
-async fn read_socket() -> anyhow::Result<serde_json::Value> {
-    tokio::time::timeout(std::time::Duration::from_secs(6), fetch_snapshot()).await?
-}
-
-async fn fetch_snapshot() -> anyhow::Result<serde_json::Value> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let mut stream = tokio::net::UnixStream::connect(socket_path()).await?;
-    stream.write_all(b"snapshot\n").await?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
-    if response.is_empty() {
-        anyhow::bail!("the control socket returned no snapshot");
-    }
-    serde_json::from_slice(&response).context("the control socket returned invalid JSON")
-}
-
 fn events_path() -> PathBuf {
     std::env::var_os("DAER_STATUS_EVENTS").map_or_else(
         || PathBuf::from(crate::incident::EVENT_LOG_PATH),
@@ -179,9 +161,6 @@ fn events_path() -> PathBuf {
 }
 
 /// Prints every JSON event whose `fields.flow_id` equals `flow`.
-///
-/// The flow record is not a second store: it is the same event stream, filtered by the one
-/// field that makes a trace joinable. A missing ID is a named answer, not an empty page.
 fn print_flow(flow: &str) -> anyhow::Result<()> {
     let path = events_path();
     let text = std::fs::read_to_string(&path).with_context(|| {
@@ -218,38 +197,25 @@ fn print_flow(flow: &str) -> anyhow::Result<()> {
 }
 
 async fn print_view(view: &str, sub_filter: Option<&str>, json: bool) -> anyhow::Result<()> {
-    let value = crate::control::query(view).await?;
+    let request = match view {
+        "nodes" => Request::with_params(
+            Method::NodesList,
+            &NodesListParams {
+                subscription: sub_filter.map(str::to_owned),
+            },
+        )?,
+        "groups" => Request::new(Method::GroupsList),
+        "elections" => Request::new(Method::ElectionsList),
+        other => anyhow::bail!("unknown status view {other:?}"),
+    };
+    let (_, value) = crate::ipc::client::call_read::<serde_json::Value>(&request).await?;
     if json {
-        if view == "nodes"
-            && let Some(sub) = sub_filter
-        {
-            let sub = sub.strip_prefix('@').unwrap_or(sub);
-            let filtered: Vec<serde_json::Value> = value
-                .get("nodes")
-                .and_then(serde_json::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|n| {
-                    n.get("node")
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(daer_primitives::node_id::split_subscription_node)
-                        .is_some_and(|(s, _)| s == sub)
-                })
-                .cloned()
-                .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({ "nodes": filtered }))?
-            );
-            return Ok(());
-        }
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
     let style = Style::detect();
     match view {
         "nodes" => {
-            let sub_target = sub_filter.map(|s| s.strip_prefix('@').unwrap_or(s));
             let mut table = Table::new([
                 "NODE",
                 "GROUP",
@@ -266,12 +232,6 @@ async fn print_view(view: &str, sub_filter: Option<&str>, json: bool) -> anyhow:
                 .flatten()
             {
                 let name = text(node, "node");
-                if let Some(target) = sub_target
-                    && !daer_primitives::node_id::split_subscription_node(&name)
-                        .is_some_and(|(s, _)| s == target)
-                {
-                    continue;
-                }
                 let udp = if node
                     .get("udp")
                     .and_then(serde_json::Value::as_bool)
@@ -488,6 +448,13 @@ pub(crate) fn styled_health_text(health: Option<&serde_json::Value>, style: Styl
         .get("alive")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let in_cooldown = health
+        .get("in_cooldown")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if in_cooldown {
+        return style.yellow("⚠ cooldown");
+    }
     match health.get("latency_us").and_then(serde_json::Value::as_u64) {
         Some(micros) if alive => style.green(&format!("● {:.1}ms", micros as f64 / 1000.0)),
         Some(_) => style.red("✕ dead"),
@@ -518,12 +485,14 @@ fn print_human(snapshot: &Snapshot) {
     println!("  namespace  : {}", get("/datapath/namespace"));
     println!("  port       : {}", get("/datapath/port"));
     println!(
-        "  flows      : in_flight={} accepted={} failed={} rejected={} exhausted={}",
+        "  flows      : in_flight={} accepted={} failed={} rejected={} exhausted={} to_upstream={} to_client={}",
         get("/flows/in_flight"),
         get("/flows/accepted"),
         get("/flows/failed"),
         get("/flows/rejected"),
         get("/flows/exhausted"),
+        get("/flows/to_upstream"),
+        get("/flows/to_client"),
     );
     println!(
         "  dns        : hits={} stale={} misses={} upstream_errors={}",
@@ -615,43 +584,6 @@ fn print_human(snapshot: &Snapshot) {
     }
 }
 
-/// Binds the read-only status socket and serves the last snapshot.
-///
-/// The daemon calls this once. A failure is not fatal: `daer status` falls back to the state
-/// file, which is exactly the path a crash leaves behind. The socket is root-owned and
-/// `0600`; there is no network listener and no authentication layer to get wrong.
-pub fn spawn_socket(
-    snapshots: tokio::sync::watch::Receiver<std::sync::Arc<str>>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let socket_path = socket_path();
-    let listener = match crate::local_rpc::bind_private(&socket_path) {
-        Ok(listener) => listener,
-        Err(error) => {
-            daer_observe::debug!(
-                daer_observe::EventCode::DaemonStatusSocketFailed,
-                path = %socket_path.display(),
-                %error,
-                "could not bind the read-only status socket"
-            );
-            return None;
-        }
-    };
-    crate::local_rpc::spawn(listener, "status", move |stream| {
-        let snapshot = std::sync::Arc::clone(&snapshots.borrow());
-        serve_snapshot(stream, snapshot)
-    })
-}
-
-async fn serve_snapshot(mut stream: tokio::net::UnixStream, snapshot: std::sync::Arc<str>) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let mut request = [0; b"snapshot\n".len()];
-    if stream.read_exact(&mut request).await.is_err() || &request != b"snapshot\n" {
-        let _ = stream.write_all(b"{\"error\":\"unknown request\"}\n").await;
-        return;
-    }
-    let _ = stream.write_all(snapshot.as_bytes()).await;
-}
-
 fn write_bundle(directory: &Path, snapshot: &Snapshot) -> anyhow::Result<PathBuf> {
     let directory = directory.to_path_buf();
     crate::private_fs::ensure_dir(&directory)
@@ -659,8 +591,6 @@ fn write_bundle(directory: &Path, snapshot: &Snapshot) -> anyhow::Result<PathBuf
     let state = serde_json::to_vec_pretty(&snapshot.value)?;
     crate::private_fs::write_private(&directory.join("snapshot.json"), &state)?;
 
-    // The event stream is the machine-readable half of the same run. Copy it when it is
-    // readable; a bundle without it still has the snapshot and an explicit manifest.
     if let Ok(events) = std::fs::read(events_path()) {
         crate::private_fs::write_private(&directory.join("events.jsonl"), &events)?;
     }
@@ -700,25 +630,9 @@ fn write_bundle(directory: &Path, snapshot: &Snapshot) -> anyhow::Result<PathBuf
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn snapshot_command_requires_the_complete_line() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        for (suffix, valid) in [(b"shot\n", true), (b"shot!", false)] {
-            let (server, mut client) = tokio::net::UnixStream::pair().unwrap();
-            client.write_all(b"snap").await.unwrap();
-            let task = tokio::spawn(serve_snapshot(server, "{}".into()));
-            tokio::task::yield_now().await;
-            client.write_all(suffix).await.unwrap();
-            let mut reply = String::new();
-            client.read_to_string(&mut reply).await.unwrap();
-            task.await.unwrap();
-            assert_eq!(reply == "{}", valid);
-        }
-    }
-
     #[test]
     fn the_snapshot_paths_are_the_documented_ones() {
-        assert_eq!(SOCKET_PATH, "/run/daer/control.sock");
+        assert_eq!(SOCKET_PATH, "/run/daer/status.sock");
         assert_eq!(STATE_PATH, "/run/daer/state.json");
     }
 

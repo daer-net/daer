@@ -103,6 +103,11 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     // without it, a file-backed `rule-set(...)` is "unknown" in `--dry-run` while the daemon
     // resolves it normally (ADR-0006 / [INV-LOADER-01]).
     let rule_providers = resolved.rule_providers.pool.clone();
+    let initial_assets = build_assets_status(
+        &resolved.config,
+        &resolved.subscriptions,
+        &resolved.rule_providers.providers,
+    );
     let loaded = resolved.config;
     // The bootstrap subscriber was installed before `load_resolved`, so subscription and
     // provider warnings are visible. This applies the configuration's level; a malformed
@@ -293,15 +298,40 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     let bpf_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let telemetry_task = telemetry
         .map(|telemetry| spawn_datapath_telemetry(telemetry, std::sync::Arc::clone(&bpf_snapshot)));
-    // Publish this run before accepting status requests or signalling readiness.
-    let (status, snapshots) = tokio::sync::watch::channel(write_state(
-        &daemon,
-        dns.as_ref(),
-        &bpf_snapshot,
+
+    let assets = Arc::new(std::sync::RwLock::new(initial_assets));
+    let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
+    let (ipc_shutdown_tx, ipc_shutdown_rx) = tokio::sync::watch::channel(false);
+    let ipc_ctx = Arc::new(crate::ipc::server::IpcContext::new(
+        daemon.generations(),
+        Arc::clone(&daemon.ids),
+        daemon.supervisor.handle(),
+        daemon.flow_registry(),
+        daemon.datagram_stats(),
+        dns.as_ref().map(|server| Arc::clone(&server.resolver)),
+        Arc::clone(&bpf_snapshot),
+        daemon.datapath.clone(),
+        daemon.port,
+        daemon
+            .ingress()
+            .map(|ingress| ingress.namespace.name().to_owned()),
+        daemon
+            .datagrams
+            .as_ref()
+            .is_some_and(|ingress| ingress.feedback_enabled()),
+        Some(options.config.clone()),
         run_started,
+        Arc::clone(&assets),
+        crate::ipc::events::global_bus(),
+        Some(reload_tx),
+        ipc_shutdown_rx,
     ));
-    let status_task = crate::status::spawn_socket(snapshots);
-    let admin_task = crate::control::spawn_admin(daemon.generations());
+
+    // Publish this run's crash-fallback state file before accepting IPC requests or
+    // signalling readiness.
+    write_state_file(&ipc_ctx);
+
+    let (status_task, admin_task) = spawn_ipc_endpoints(Arc::clone(&ipc_ctx));
 
     let result = serve_until_signal(ServeInputs {
         #[cfg(unix)]
@@ -315,16 +345,16 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         resolved_pool: &resolved.rule_providers.pool,
         notifier: &notifier,
         dns: dns.as_mut(),
-        bpf: &bpf_snapshot,
-        status,
-        started: run_started,
+        ipc: Arc::clone(&ipc_ctx),
+        reload_rx,
         socket_config: socket_config.clone(),
     })
     .await;
-    for task in [telemetry_task, status_task, admin_task]
-        .into_iter()
-        .flatten()
-    {
+    let _ = ipc_shutdown_tx.send(true);
+    for task in [status_task, admin_task].into_iter().flatten() {
+        let _ = task.await;
+    }
+    if let Some(task) = telemetry_task {
         task.abort();
         let _ = task.await;
     }
@@ -339,167 +369,162 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     result
 }
 
-fn worker_status(load: daer_observe::capacity::Occupancy) -> serde_json::Value {
-    serde_json::json!({
-        "current": load.current,
-        "peak": load.peak,
-        "limit": load.limit,
-        "saturations": load.saturations,
-    })
-}
+/// Binds `/run/daer/status.sock` (read-only) and `/run/daer/admin.sock` (read+write),
+/// applies opt-in group delegation (`DAER_STATUS_GROUP`, `DAER_ADMIN_GROUP`), and spawns
+/// both unified NDJSON v1 IPC listeners (ADR-0068).
+fn spawn_ipc_endpoints(
+    ctx: Arc<crate::ipc::server::IpcContext>,
+) -> (
+    Option<tokio::task::JoinHandle<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let status_path = crate::ipc::status_socket_path();
+    let admin_path = crate::ipc::admin_socket_path();
 
-/// Linux procfs is optional for diagnostics. An unreadable metric is unknown, never zero.
-fn process_status() -> serde_json::Value {
-    let rss_kib = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-        });
-    // Exclude the directory descriptor opened by this measurement.
-    let fds = std::fs::read_dir("/proc/self/fd")
-        .ok()
-        .and_then(|mut entries| {
-            entries
-                .try_fold(0usize, |count, entry| entry.ok().map(|_| count + 1))?
-                .checked_sub(1)
-        });
-    serde_json::json!({"rss_kib": rss_kib, "fds": fds})
-}
+    let bound_status = match crate::local_rpc::bind_private(&status_path) {
+        Ok(bound) => Some(bound),
+        Err(error) => {
+            daer_observe::debug!(
+                daer_observe::EventCode::DaemonStatusSocketFailed,
+                path = %status_path.display(),
+                %error,
+                "could not bind the read-only status socket"
+            );
+            None
+        }
+    };
+    let bound_admin = match crate::local_rpc::bind_private(&admin_path) {
+        Ok(bound) => Some(bound),
+        Err(error) => {
+            daer_observe::warn!(
+                daer_observe::EventCode::ElectionSocketFailed,
+                path = %admin_path.display(),
+                %error,
+                "could not bind the runtime admin socket"
+            );
+            None
+        }
+    };
 
-/// Writes the versioned status snapshot atomically.
-///
-/// The snapshot is the same data `daer status --json` returns. A failed write is a debug
-/// event, not a service failure: the live socket remains the authoritative path and the file
-/// is the crash fallback.
-fn write_state(
-    daemon: &Daemon,
-    dns: Option<&DnsHandle>,
-    bpf: &std::sync::Arc<std::sync::Mutex<Option<daer_ebpf::telemetry::BpfCounters>>>,
-    started: Instant,
-) -> Arc<str> {
-    let generation = daemon.generation();
-    let stats = daemon.stats();
-    let admission = daemon.supervisor.admission();
-    let datagram_stats = daemon.datagram_stats();
-    let datagram = datagram_stats.as_ref().map(|stats| stats.snapshot());
-    let dns_workers = dns.map(|server| {
-        let stats = server.resolver.stats();
-        serde_json::json!({
-            "tcp": worker_status(stats.tcp_workers()),
-            "udp": worker_status(stats.udp_workers()),
-        })
-    });
-    let dns = dns.map(|dns| dns.resolver.stats().snapshot());
-    let bpf = bpf
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone();
-    let policy_hash = generation
-        .policy_hash()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-
-    let udp = datagram_stats
+    let status_gid = crate::ipc::group_gid_from_env(crate::ipc::STATUS_GROUP_ENV);
+    let admin_gid = crate::ipc::group_gid_from_env(crate::ipc::ADMIN_GROUP_ENV);
+    let runtime_dir = if status_path == Path::new(daer_ipc::STATUS_SOCKET_PATH)
+        || admin_path == Path::new(daer_ipc::ADMIN_SOCKET_PATH)
+    {
+        Path::new(daer_ipc::ADMIN_SOCKET_PATH).parent()
+    } else {
+        None
+    };
+    let status_delegation = bound_status
         .as_ref()
-        .zip(datagram)
-        .map(|(stats, snapshot)| {
-            serde_json::json!({
-                "session_limit": stats.session_limit(),
-                "peak_sessions": snapshot.peak_sessions,
-                "workers": worker_status(stats.workers()),
-                "worker_drops": snapshot.workers_full,
-                "session_drops": snapshot.sessions_full,
-            })
-        });
-    let capacity = serde_json::json!({
-        "process": process_status(),
-        "tcp": {
-            "limit": admission.limit,
-            "peak": admission.peak,
-            "denied": admission.denied,
-        },
-        "udp": udp,
-        "dns": dns_workers,
-        "bpf_failures": bpf.as_ref().map(daer_ebpf::telemetry::BpfCounters::capacity_failures),
-    });
-    let value = serde_json::json!({
-        "schema": 1,
-        "sampled_at_ms": crate::status::timestamp_ms(),
-        "capacity": capacity,
-        "event_suppressed":daer_observe::counters::suppressed(),
-        "run_id": daemon.ids.run_id().to_string(),
-        "pid": std::process::id(),
-        "uptime_secs": started.elapsed().as_secs(),
-        "generation": {
-            "id": generation.id().to_string(),
-            "policy_hash": format!("sha256:{policy_hash}"),
-            "rules": generation.rules(),
-            "groups": generation.groups(),
-            "elections": generation.elections(),
-            "nodes": generation.nodes(),
-            "warnings": generation.warnings(),
-        },
-        "selection": {
-            "groups": generation.router().groups(),
-            "elections": generation.router().elections(),
-        },
-        "datapath": {
-            "attached": daemon.datapath.is_attached(),
-            "udp_reject": daemon.datagrams.as_ref().is_some_and(|ingress| ingress.feedback_enabled()),
-            "skipped": daemon.datapath.skipped,
-            "port": daemon.port,
-            "namespace": daemon.ingress().map(|ingress| ingress.namespace.name()),
-        },
-        "flows": {
-            "in_flight": daemon.supervisor.in_flight(),
-            "accepted": stats.accepted,
-            "rejected": stats.rejected,
-            "failed": stats.failed,
-            "exhausted": stats.exhausted,
-            "panicked": stats.panicked,
-        },
-        "datagram": datagram.map(|stats| serde_json::json!({
-            "to_upstream": stats.to_upstream,
-            "to_client": stats.to_client,
-            "sessions_opened": stats.sessions_opened,
-            "active_sessions": stats.active_sessions,
-            "dropped_full": stats.dropped_full,
-            "dropped_policy": stats.dropped_policy,
-            "reject_submitted": stats.reject_submitted,
-            "reject_suppressed": stats.reject_suppressed,
-            "reject_failed": stats.reject_failed,
-            "dropped_failed": stats.dropped_failed,
-        })),
-        "dns": dns.map(|stats| serde_json::json!({
-            "hits": stats.hits,
-            "stale_hits": stats.stale_hits,
-            "misses": stats.misses,
-            "upstream_calls": stats.upstream_calls,
-            "upstream_errors": stats.upstream_errors,
-            "rejects": stats.rejects,
-            "as_is": stats.as_is,
-            "failovers": stats.failovers,
-        })),
-        "event_counters": daer_observe::counters::snapshot(),
-        "bpf": bpf.map(|counters| {
-            let mut values = serde_json::Map::new();
-            for (key, value) in counters.nonzero() {
-                values.insert(key.to_string(), serde_json::Value::from(value));
-            }
-            serde_json::Value::Object(values)
-        }),
-    });
+        .map(|_| (status_path.as_path(), status_gid));
+    let admin_delegation = bound_admin
+        .as_ref()
+        .map(|_| (admin_path.as_path(), admin_gid));
+    if let Err(error) =
+        crate::ipc::apply_delegation(runtime_dir, status_delegation, admin_delegation)
+    {
+        daer_observe::warn!(
+            daer_observe::EventCode::ElectionSocketFailed,
+            path = %admin_path.display(),
+            %error,
+            "could not delegate local IPC socket access; sockets remain owner-only"
+        );
+    }
 
+    let status_task = bound_status.and_then(|bound| {
+        crate::ipc::server::spawn_endpoint(
+            bound,
+            "status",
+            daer_ipc::SocketScope::Read,
+            Arc::clone(&ctx),
+        )
+    });
+    let admin_task = bound_admin.and_then(|bound| {
+        crate::ipc::server::spawn_endpoint(bound, "admin", daer_ipc::SocketScope::Admin, ctx)
+    });
+    (status_task, admin_task)
+}
+
+/// Builds credential-free asset status metadata for `assets.status` (ADR-0068).
+fn build_assets_status(
+    config: &daer_config::Config,
+    subscriptions: &[daer_control::ResolvedSubscription],
+    providers: &[daer_control::ResolvedRuleProvider],
+) -> daer_ipc::AssetsStatusResult {
+    let now = crate::ipc::now_ms();
+    let subs = subscriptions
+        .iter()
+        .map(|sub| daer_ipc::SubscriptionStatusView {
+            name: sub.name.clone(),
+            source: if sub.fallback.is_some() {
+                "cache".to_owned()
+            } else {
+                "network".to_owned()
+            },
+            accepted: sub.accepted,
+            unsupported: 0,
+            rejected: sub.rejected,
+            refreshed_at_ms: sub.fetched_at.saturating_mul(1_000),
+            last_error: sub.fallback.as_ref().map(ToString::to_string),
+        })
+        .collect();
+    let rule_providers = providers
+        .iter()
+        .map(|provider| {
+            let interval_secs = config
+                .rule_provider
+                .iter()
+                .find(|decl| decl.name == provider.name)
+                .and_then(|decl| decl.interval.as_ref())
+                .and_then(|span| span.as_std())
+                .map(|dur| dur.as_secs());
+            daer_ipc::RuleProviderStatusView {
+                name: provider.name.clone(),
+                kind: match provider.provider_type {
+                    daer_config::ProviderType::File => "file".to_owned(),
+                    daer_config::ProviderType::Http => "http".to_owned(),
+                },
+                format: match provider.format {
+                    daer_config::ProviderFormat::Drb => "drb".to_owned(),
+                    daer_config::ProviderFormat::Text => "text".to_owned(),
+                },
+                interval_secs,
+                domain_count: provider.domains,
+                ip_count: provider.intervals,
+                source: if provider.error.is_some() {
+                    "failed".to_owned()
+                } else if provider.from_cache {
+                    "cache".to_owned()
+                } else {
+                    match provider.provider_type {
+                        daer_config::ProviderType::File => "file".to_owned(),
+                        daer_config::ProviderType::Http => "network".to_owned(),
+                    }
+                },
+                refreshed_at_ms: Some(now),
+                last_error: provider.error.clone(),
+            }
+        })
+        .collect();
+    daer_ipc::AssetsStatusResult {
+        subscriptions: subs,
+        rule_providers,
+    }
+}
+
+/// Writes the versioned status snapshot atomically to `/run/daer/state.json`.
+///
+/// The live IPC sockets assemble snapshots directly from in-memory atomics; this file is
+/// strictly the crash fallback when the daemon is no longer running.
+fn write_state_file(ctx: &crate::ipc::server::IpcContext) {
+    let snapshot = ctx.build_snapshot();
     let state_path = crate::status::state_path();
-    let bytes: Arc<str> = format!("{value:#}\n").into();
-    if let Err(error) = crate::private_fs::write_atomic(&state_path, bytes.as_bytes()) {
+    let Ok(mut bytes) = serde_json::to_vec_pretty(&snapshot) else {
+        return;
+    };
+    bytes.push(b'\n');
+    if let Err(error) = crate::private_fs::write_atomic(&state_path, &bytes) {
         daer_observe::debug!(
             daer_observe::EventCode::DaemonStateWriteFailed,
             path = %state_path.display(),
@@ -507,7 +532,6 @@ fn write_state(
             "could not write the runtime state snapshot"
         );
     }
-    bytes
 }
 
 /// How often the datapath ring is drained and how often counters are snapshotted.
@@ -1046,13 +1070,12 @@ struct ServeInputs<'a> {
     resolved_pool: &'a RuleProviderPool,
     notifier: &'a Notifier,
     dns: Option<&'a mut DnsHandle>,
-    status: tokio::sync::watch::Sender<Arc<str>>,
-    bpf: &'a std::sync::Arc<std::sync::Mutex<Option<daer_ebpf::telemetry::BpfCounters>>>,
-    started: Instant,
+    ipc: Arc<crate::ipc::server::IpcContext>,
+    reload_rx: tokio::sync::mpsc::Receiver<crate::ipc::server::ReloadCommand>,
     socket_config: SocketConfig,
 }
 
-/// Serves until a signal, reloading on `SIGHUP` or provider refresh interval.
+/// Serves until a signal, reloading on `SIGHUP`, `daemon.reload`, or provider refresh interval.
 async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
     let ServeInputs {
         #[cfg(unix)]
@@ -1072,9 +1095,8 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
         resolved_pool,
         notifier,
         mut dns,
-        status,
-        bpf,
-        started,
+        ipc,
+        mut reload_rx,
         socket_config,
     } = inputs;
     let serve = daemon.serve(async move {
@@ -1206,51 +1228,96 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
             }
             _ = hangup.recv() => {
                 notifier.reloading();
-                let reloaded =
-                    reload(
-                        daemon,
-                        options,
-                        router_options,
-                        ebpf,
-                        health,
-                        socket_config.clone(),
-                    )
-                    .await;
-                // `RELOADING=1` is only cleared by `READY=1`. It must be sent even when the
-                // new configuration was rejected, because the old generation is still serving.
-                if reloaded.is_some() {
+                let outcome = reload_all(
+                    daemon,
+                    options,
+                    router_options,
+                    ebpf,
+                    health,
+                    &ipc,
+                    socket_config.clone(),
+                )
+                .await;
+                if let Ok((_, reloaded_pool)) = outcome {
                     notifier.ready("reloaded; serving the new generation");
+                    provider_pool = reloaded_pool;
+                    refresh_provider_cadence(
+                        options,
+                        &mut schedule,
+                        &mut provider_ticker,
+                        &mut last_refresh,
+                    );
                 } else {
                     notifier.ready("reload rejected; the previous generation is still serving");
                 }
-                if let Some(reloaded_pool) = reloaded {
-                    provider_pool = reloaded_pool;
-                    // SIGHUP may have changed `[[rule-set]]`, so the cadence is rebuilt
-                    // from the configuration that was just reloaded. Keeping the startup
-                    // ticker would leave a changed `interval` silently ignored for the
-                    // daemon's lifetime.
-                    match daer_config::load(&options.config) {
-                        Ok(reloaded) => {
-                            schedule = ProviderSchedule::from_config(&reloaded.config);
-                            provider_ticker = schedule.min_interval().map(tokio::time::interval);
-                            if let Some(ticker) = &mut provider_ticker {
-                                ticker.reset();
+            }
+            Some(cmd) = reload_rx.recv() => {
+                daer_observe::info!(
+                    daer_observe::EventCode::IpcReloadRequested,
+                    scope = ?cmd.scope,
+                    peer_uid = cmd.peer_uid,
+                    peer_pid = cmd.peer_pid,
+                    "daemon reload requested via admin socket"
+                );
+                let reply = match cmd.scope {
+                    daer_ipc::ReloadScope::All => {
+                        notifier.reloading();
+                        match reload_all(
+                            daemon,
+                            options,
+                            router_options,
+                            ebpf,
+                            health,
+                            &ipc,
+                            socket_config.clone(),
+                        )
+                        .await
+                        {
+                            Ok((report, reloaded_pool)) => {
+                                notifier.ready("reloaded; serving the new generation");
+                                provider_pool = reloaded_pool;
+                                refresh_provider_cadence(
+                                    options,
+                                    &mut schedule,
+                                    &mut provider_ticker,
+                                    &mut last_refresh,
+                                );
+                                Ok(report)
                             }
-                            last_refresh.clear();
-                        }
-                        Err(error) => {
-                            // The full reload succeeded, so this is a file change racing the
-                            // second read. Keep the previous cadence rather than stopping the
-                            // daemon over a value it already knows how to run with.
-                            daer_observe::warn!(daer_observe::EventCode::ProviderCadenceRereadFailed,%error, "could not re-read the provider cadence; keeping the previous schedule");
+                            Err(error) => {
+                                notifier.ready(
+                                    "reload rejected; the previous generation is still serving",
+                                );
+                                Err(error)
+                            }
                         }
                     }
-                }
-                // A rejected reload leaves both the running generation and the cadence
-                // untouched: a typo must not stop a working proxy.
+                    daer_ipc::ReloadScope::RuleProviders => {
+                        let all_tags: Vec<String> = schedule
+                            .entries()
+                            .iter()
+                            .map(|entry| entry.name.clone())
+                            .collect();
+                        refresh_provider_tags(
+                            all_tags,
+                            &mut last_refresh,
+                            &mut provider_pool,
+                            ProviderRefreshContext {
+                                options,
+                                router_options,
+                                daemon,
+                                ebpf,
+                                health,
+                                ipc: &ipc,
+                            },
+                        )
+                        .await
+                    }
+                };
+                let _ = cmd.reply.send(reply);
             }
             _ = state_ticker.tick() => {
-                status.send_replace(write_state(daemon, dns.as_deref(), bpf, started));
+                write_state_file(&ipc);
             }
             _ = async {
                 match &mut provider_ticker {
@@ -1258,19 +1325,27 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
                     None => std::future::pending().await,
                 }
             } => {
-                refresh_due_providers(
-                    &schedule,
-                    &mut last_refresh,
-                    &mut provider_pool,
-                    ProviderRefreshContext {
-                        options,
-                        router_options,
-                        daemon,
-                        ebpf,
-                        health,
-                    },
-                )
-                .await;
+                let due: Vec<String> = schedule
+                    .due(|tag| last_refresh.get(tag).map(Instant::elapsed))
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                if !due.is_empty() {
+                    let _ = refresh_provider_tags(
+                        due,
+                        &mut last_refresh,
+                        &mut provider_pool,
+                        ProviderRefreshContext {
+                            options,
+                            router_options,
+                            daemon,
+                            ebpf,
+                            health,
+                            ipc: &ipc,
+                        },
+                    )
+                    .await;
+                }
             }
         }
         #[cfg(not(unix))]
@@ -1303,28 +1378,63 @@ struct ProviderRefreshContext<'a> {
     daemon: &'a Daemon,
     ebpf: Option<&'a daer_control::datapath::Attached>,
     health: &'a mut HealthScheduler,
+    ipc: &'a crate::ipc::server::IpcContext,
 }
 
-async fn refresh_due_providers(
-    schedule: &ProviderSchedule,
+fn refresh_provider_cadence(
+    options: &RunOptions,
+    schedule: &mut ProviderSchedule,
+    provider_ticker: &mut Option<tokio::time::Interval>,
+    last_refresh: &mut HashMap<String, Instant>,
+) {
+    match daer_config::load(&options.config) {
+        Ok(reloaded) => {
+            *schedule = ProviderSchedule::from_config(&reloaded.config);
+            *provider_ticker = schedule.min_interval().map(tokio::time::interval);
+            if let Some(ticker) = provider_ticker {
+                ticker.reset();
+            }
+            last_refresh.clear();
+        }
+        Err(error) => {
+            daer_observe::warn!(
+                daer_observe::EventCode::ProviderCadenceRereadFailed,
+                %error,
+                "could not re-read the provider cadence; keeping the previous schedule"
+            );
+        }
+    }
+}
+
+async fn refresh_provider_tags(
+    due: Vec<String>,
     last_refresh: &mut HashMap<String, Instant>,
     pool: &mut RuleProviderPool,
     context: ProviderRefreshContext<'_>,
-) {
+) -> Result<daer_ipc::DaemonReloadResult, daer_ipc::ErrorBody> {
     let ProviderRefreshContext {
         options,
         router_options,
         daemon,
         ebpf,
         health,
+        ipc,
     } = context;
-    let due: Vec<String> = schedule
-        .due(|tag| last_refresh.get(tag).map(Instant::elapsed))
-        .iter()
-        .map(|entry| entry.name.clone())
-        .collect();
+    let current_gen = daemon.generation();
     if due.is_empty() {
-        return;
+        return Ok(daer_ipc::DaemonReloadResult {
+            scope: daer_ipc::ReloadScope::RuleProviders,
+            reloaded: false,
+            previous: current_gen.id().to_string(),
+            generation: current_gen.id().to_string(),
+            routing_changed: false,
+            build_time_ms: 0,
+            rules: current_gen.rules(),
+            groups: current_gen.groups(),
+            elections: current_gen.elections(),
+            nodes: current_gen.nodes(),
+            warnings: Vec::new(),
+        });
     }
 
     // Read the declarations from disk without the network: a provider refresh must not turn
@@ -1333,7 +1443,10 @@ async fn refresh_due_providers(
         Ok(loaded) => loaded.config,
         Err(error) => {
             daer_observe::error!(daer_observe::EventCode::ProviderRefreshSkipped,%error, "rule provider refresh skipped: the configuration does not load");
-            return;
+            return Err(daer_ipc::ErrorBody::new(
+                daer_ipc::ErrorCode::ReloadRejected,
+                format!("rule provider refresh skipped: {error}"),
+            ));
         }
     };
     let directory = options
@@ -1347,10 +1460,8 @@ async fn refresh_due_providers(
     };
 
     let mut changed = false;
-    // Refresh into a copy. The running generation must keep routing with the pool it was
-    // built from until `daemon.reload` accepts the new one; mutating `pool` first would make
-    // a rejected refresh look "unchanged" on the next tick and strand the new rules forever.
     let mut staged = pool.clone();
+    let now_ms = crate::ipc::now_ms();
     for tag in due {
         last_refresh.insert(tag.clone(), Instant::now());
         let Some(provider) = config
@@ -1358,7 +1469,6 @@ async fn refresh_due_providers(
             .iter()
             .find(|provider| provider.name == tag)
         else {
-            // The tag vanished from the configuration; SIGHUP owns that transition.
             daer_observe::debug!(daer_observe::EventCode::ProviderRemoved,%tag, "rule provider no longer declared; nothing to refresh");
             continue;
         };
@@ -1375,20 +1485,24 @@ async fn refresh_due_providers(
         match refreshed.outcome {
             RefreshOutcome::Changed => {
                 if let Some(set) = refreshed.set {
+                    let domains = set.domain_patterns();
+                    let ips = set.v4_intervals().len() + set.v6_intervals().len();
                     staged.insert(tag.clone(), set);
                     changed = true;
+                    update_provider_asset(ipc, &tag, "network", Some((domains, ips)), now_ms, None);
                 }
                 daer_observe::info!(daer_observe::EventCode::ProviderUpdated,%tag, "rule provider updated");
             }
             RefreshOutcome::Unchanged => {
-                // The provider answered 304: its rules are what is already loaded. Touching the
-                // generation here is what used to reset measured latency for no reason.
+                update_provider_asset(ipc, &tag, "unchanged", None, now_ms, None);
                 daer_observe::debug!(daer_observe::EventCode::ProviderUnchanged,%tag, "rule provider unchanged");
             }
             RefreshOutcome::Failed => {
+                let err_text = refreshed.error.as_deref().unwrap_or("unknown");
+                update_provider_asset(ipc, &tag, "failed", None, now_ms, Some(err_text.to_owned()));
                 daer_observe::warn!(daer_observe::EventCode::ProviderRefreshFailed,
                     %tag,
-                    error = refreshed.error.as_deref().unwrap_or("unknown"),
+                    error = err_text,
                     error_code = %daer_observe::diagnostic::codes::PROVIDER_FETCH,
                     "rule provider refresh failed; keeping the running rule set"
                 );
@@ -1397,16 +1511,26 @@ async fn refresh_due_providers(
     }
 
     if !changed {
-        return;
+        return Ok(daer_ipc::DaemonReloadResult {
+            scope: daer_ipc::ReloadScope::RuleProviders,
+            reloaded: false,
+            previous: current_gen.id().to_string(),
+            generation: current_gen.id().to_string(),
+            routing_changed: false,
+            build_time_ms: 0,
+            rules: current_gen.rules(),
+            groups: current_gen.groups(),
+            elections: current_gen.elections(),
+            nodes: current_gen.nodes(),
+            warnings: Vec::new(),
+        });
     }
 
-    // Only a real content change reaches the data path, and it goes through the same
-    // load-then-swap shape as a reload so a failure cannot leave a half-published policy.
     let republished_options = router_options
         .clone()
         .with_rule_providers(Some(std::sync::Arc::new(staged.clone())));
-    match daemon.reload(&config, &republished_options) {
-        Ok(()) => {
+    match daemon.reload_report(&config, &republished_options) {
+        Ok(report) => {
             *pool = staged;
             daemon.generation().router().reconcile_overrides();
             publish_generation(daemon, ebpf);
@@ -1416,9 +1540,50 @@ async fn refresh_due_providers(
                 providers = pool.len(),
                 "rule provider refresh published a new generation"
             );
+            Ok(daer_ipc::DaemonReloadResult {
+                scope: daer_ipc::ReloadScope::RuleProviders,
+                reloaded: true,
+                previous: report.previous.to_string(),
+                generation: report.generation.to_string(),
+                routing_changed: report.routing_changed,
+                build_time_ms: u64::try_from(report.build_time.as_millis()).unwrap_or(u64::MAX),
+                rules: report.rules,
+                groups: report.groups,
+                elections: report.elections,
+                nodes: report.nodes,
+                warnings: report.warnings,
+            })
         }
         Err(error) => {
             daer_observe::error!(daer_observe::EventCode::ProviderRefreshRejected,%error, "refresh rejected; the running generation is unchanged");
+            Err(daer_ipc::ErrorBody::new(
+                daer_ipc::ErrorCode::ReloadRejected,
+                error.to_string(),
+            ))
+        }
+    }
+}
+
+fn update_provider_asset(
+    ipc: &crate::ipc::server::IpcContext,
+    name: &str,
+    source: &str,
+    counts: Option<(usize, usize)>,
+    ts_ms: u64,
+    error: Option<String>,
+) {
+    let mut assets = ipc.assets.write().unwrap_or_else(|err| err.into_inner());
+    if let Some(entry) = assets
+        .rule_providers
+        .iter_mut()
+        .find(|entry| entry.name == name)
+    {
+        entry.source = source.to_owned();
+        entry.refreshed_at_ms = Some(ts_ms);
+        entry.last_error = error;
+        if let Some((domains, ips)) = counts {
+            entry.domain_count = domains;
+            entry.ip_count = ips;
         }
     }
 }
@@ -1628,14 +1793,15 @@ impl HealthScheduler {
 /// task would fix the latency and is the right shape once reload also republishes kernel state
 /// under a lock — that is tracked in `docs/dev/roadmap.md` §2.5, together with the 1000-reload
 /// soak that would measure it.
-async fn reload(
+async fn reload_all(
     daemon: &Daemon,
     options: &RunOptions,
     router_options: &RouterOptions,
     ebpf: Option<&daer_control::datapath::Attached>,
     health: &mut HealthScheduler,
+    ipc: &crate::ipc::server::IpcContext,
     socket_config: SocketConfig,
-) -> Option<RuleProviderPool> {
+) -> Result<(daer_ipc::DaemonReloadResult, RuleProviderPool), daer_ipc::ErrorBody> {
     let loaded = match daer_control::load_resolved_with_socket_config(
         &options.config,
         DEFAULT_LOAD_TIMEOUT,
@@ -1645,8 +1811,6 @@ async fn reload(
     {
         Ok(loaded) => loaded,
         Err(error) => {
-            // A file that no longer parses is the common reload failure; the running policy
-            // is untouched, which is the whole point of building before swapping.
             daer_observe::error!(
                 daer_observe::EventCode::GenerationReloadRejected,
                 generation = "pending",
@@ -1655,33 +1819,56 @@ async fn reload(
                 error_code = %daer_observe::diagnostic::codes::CONFIG_INVALID,
                 "reload rejected; the running generation is unchanged"
             );
-            return None;
+            return Err(daer_ipc::ErrorBody::new(
+                daer_ipc::ErrorCode::ReloadRejected,
+                error.to_string(),
+            ));
         }
     };
+    let next_assets = build_assets_status(
+        &loaded.config,
+        &loaded.subscriptions,
+        &loaded.rule_providers.providers,
+    );
     let reloaded_pool = loaded.rule_providers.pool.clone();
     let reloaded_options = router_options
         .clone()
         .with_rule_providers(Some(loaded.rule_providers.pool.clone()));
-    match daemon.reload(&loaded.config, &reloaded_options) {
-        Ok(()) => {
+    match daemon.reload_report(&loaded.config, &reloaded_options) {
+        Ok(report) => {
             daemon.generation().router().reconcile_overrides();
             publish_generation(daemon, ebpf);
-            // The scheduler holds the router it probes, so it has to be handed the new
-            // generation; leaving it running would measure a policy nothing routes to.
             health.restart(daemon);
+            *ipc.assets.write().unwrap_or_else(|err| err.into_inner()) = next_assets;
             let generation = daemon.generation();
-            for warning in loaded.warnings.iter().chain(generation.warnings()) {
+            let mut warnings = loaded.warnings;
+            warnings.extend(generation.warnings().iter().cloned());
+            for warning in &warnings {
                 daer_observe::warn!(daer_observe::EventCode::DaemonConfigWarning,%warning, "configuration warning");
             }
-            // The caller's refresh pool must be the one the new generation routes with,
-            // otherwise the next timer tick would re-fetch against rules that are no longer
-            // in use and report every provider as changed.
-            Some(
-                std::sync::Arc::try_unwrap(reloaded_pool)
-                    .unwrap_or_else(|shared| (*shared).clone()),
-            )
+            let pool = std::sync::Arc::try_unwrap(reloaded_pool)
+                .unwrap_or_else(|shared| (*shared).clone());
+            Ok((
+                daer_ipc::DaemonReloadResult {
+                    scope: daer_ipc::ReloadScope::All,
+                    reloaded: true,
+                    previous: report.previous.to_string(),
+                    generation: report.generation.to_string(),
+                    routing_changed: report.routing_changed,
+                    build_time_ms: u64::try_from(report.build_time.as_millis()).unwrap_or(u64::MAX),
+                    rules: report.rules,
+                    groups: report.groups,
+                    elections: report.elections,
+                    nodes: report.nodes,
+                    warnings,
+                },
+                pool,
+            ))
         }
-        Err(_) => None,
+        Err(error) => Err(daer_ipc::ErrorBody::new(
+            daer_ipc::ErrorCode::ReloadRejected,
+            error.to_string(),
+        )),
     }
 }
 

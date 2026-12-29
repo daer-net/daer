@@ -73,6 +73,7 @@ pub mod decide;
 pub mod dns_intercept;
 pub mod domain;
 pub mod election;
+pub mod flows;
 pub mod generation;
 pub mod health;
 pub mod load;
@@ -87,18 +88,20 @@ pub use daemon::{
 };
 pub use datapath::{DEVICE, DatapathError, PEER};
 pub use decide::{
-    CompiledRouting, ElectionHealth, ElectionIdentity, Explanation, GroupIdentity, NodeIdentity,
-    Router, RouterOptions, Verdict,
+    CompiledRouting, ElectionCandidateIdentity, ElectionHealth, ElectionIdentity, Explanation,
+    GroupIdentity, NodeIdentity, Router, RouterOptions, RuleSummary, RulesReport, Verdict,
 };
 pub use domain::{
     DomainLookup, DomainOutcome, DomainPlan, DomainResolver, DomainSource, NamedDetail,
     UnnamedReason,
 };
 pub use election::ElectionOverrides;
+pub use flows::{ActiveFlowRegistry, FlowL4, FlowRecord, FlowRegistration, TrackedUpstream};
 pub use generation::{Generation, GenerationId, Generations, ReloadError, ReloadReport};
 pub use health::{
-    ProbeFailure, ProbeResult, ProbeTarget, Scheduler, has_measurable_nodes,
-    policy_needs_measurement, spawn as spawn_health_scheduler,
+    ElectionProbeReport, NodeProbeResult, ProbeFailure, ProbeResult, ProbeTarget, Scheduler,
+    has_measurable_nodes, policy_needs_measurement, probe_election_now,
+    spawn as spawn_health_scheduler,
 };
 pub use load::{Resolved, load_resolved, load_resolved_with, load_resolved_with_socket_config};
 pub use netns::{INGRESS_NETNS, IngressNamespace, PreparedIngress};

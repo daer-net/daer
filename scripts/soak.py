@@ -11,10 +11,13 @@ from pathlib import Path
 def sample():
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
-        client.connect("/run/daer/control.sock")
-        client.sendall(b"snapshot\n")
+        client.connect("/run/daer/status.sock")
+        client.sendall(b'{"v":1,"method":"status.snapshot"}\n')
         with client.makefile("rb") as stream:
-            status = json.load(stream)
+            envelope = json.loads(stream.readline())
+    if not envelope.get("ok"):
+        raise RuntimeError(f"status.snapshot failed: {envelope.get('error')}")
+    status = envelope["result"]
     proc = Path("/proc") / str(status["pid"])
     flows = status["flows"]
     udp = status["datagram"]

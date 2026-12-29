@@ -32,6 +32,7 @@ mod dns_end_to_end;
 mod drb_dat_unpack;
 mod drb_workflow;
 mod ebpf_object;
+mod ipc_contract;
 mod observe_catalog_contract;
 mod outbound_architecture;
 mod protocols_architecture;

@@ -7,8 +7,15 @@ install_package() {
     bash scripts/install.sh --archive "$1" "$(sha256sum "$1" | awk '{print $1}')"
 }
 healthy() {
+    local role="${1:-candidate}"
     systemctl is-active --quiet daer
-    test -S /run/daer/control.sock
+    if [[ "$role" == baseline ]]; then
+        test -S /run/daer/status.sock || test -S /run/daer/control.sock
+    else
+        test -S /run/daer/status.sock
+        test ! -e /run/daer/control.sock
+    fi
+    test -S /run/daer/admin.sock
     test "$(stat -c %a /run/daer/state.json)" = 600
     test "$(stat -c %a /run/daer/events.jsonl)" = 600
     daer status --json | python3 -c '
@@ -28,7 +35,7 @@ CONFIG
 sha256sum /etc/daer/config.toml >/run/config.sha256
 sha256sum /usr/bin/{daer,daer-drb} /usr/lib/daer/datapath.bpf.o /usr/lib/systemd/system/daer.service >/run/old.sha256
 systemctl start daer
-healthy
+healthy baseline
 systemctl stop daer
 install_package "$2"
 if sha256sum --quiet -c /run/old.sha256 >/dev/null 2>&1; then echo "identical builds" >&2; exit 1; fi
@@ -64,7 +71,7 @@ bash scripts/install.sh --rollback
 sha256sum -c /run/old.sha256
 sha256sum -c /run/config.sha256
 systemctl start daer
-healthy
+healthy baseline
 systemctl stop daer
 test ! -e /sys/class/net/daer0
 echo "lifecycle passed"

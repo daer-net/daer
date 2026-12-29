@@ -25,6 +25,7 @@ members = [
     "crates/daer-control",
     "crates/daer-dns",
     "crates/daer-ebpf",
+    "crates/daer-ipc",
     "crates/daer-observe",
     "crates/daer-outbound",
     "crates/daer-proxy-protocols",
@@ -60,6 +61,7 @@ daer-config = { path = "crates/daer-config" }
 daer-control = { path = "crates/daer-control" }
 daer-dns = { path = "crates/daer-dns" }
 daer-ebpf = { path = "crates/daer-ebpf" }
+daer-ipc = { path = "crates/daer-ipc" }
 daer-observe = { path = "crates/daer-observe" }
 daer-outbound = { path = "crates/daer-outbound" }
 daer-proxy-protocols = { path = "crates/daer-proxy-protocols" }
@@ -138,6 +140,7 @@ daer-config = { workspace = true, features = ["schema"] }
 daer-control.workspace = true
 daer-dns.workspace = true
 daer-ebpf.workspace = true
+daer-ipc = { workspace = true, features = ["schema"] }
 daer-observe.workspace = true
 daer-outbound.workspace = true
 daer-proxy-protocols.workspace = true

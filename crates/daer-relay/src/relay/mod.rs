@@ -14,4 +14,4 @@ pub use datagram::{
     DatagramAction, DatagramFailure, DatagramLeg, DatagramRouter, DatagramService,
     DatagramSnapshot, DatagramStats, OpenDatagram, RelayOptions, ReplyFuture, serve_datagrams,
 };
-pub use stream::{Relayed, splice};
+pub use stream::{Relayed, splice, splice_counted};

@@ -1,6 +1,7 @@
 ---
 id: ADR-0047
 title: "Runtime election control is a delegated admin socket with persistent overrides"
+amended-by: [ADR-0068]
 status: accepted
 date: 2026-11-12
 scope: [cli/surface, control-plane/elections, security/authorization, packaging, observability]

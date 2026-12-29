@@ -34,7 +34,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::{Reject, RelayError};
 use crate::inbound::tcp::Accepted;
-use crate::relay::stream::{Relayed, splice};
+use crate::relay::stream::{Relayed, splice_counted};
 use crate::supervise::Supervisor;
 
 /// Where flows come from.
@@ -165,11 +165,13 @@ where
 
         // The relay owns both halves from here, and the supervisor owns the relay:
         // the loop keeps accepting, and stopping the loop leaves this flow running.
+        let task_supervisor = supervisor.handle();
         supervisor.spawn_tracked(flow.flow_id, async move {
+            let (up, down) = task_supervisor.metrics().byte_counters();
             handle_splice_result(
                 flow.flow_id,
                 flow.destination,
-                splice(flow.stream, upstream).await,
+                splice_counted(flow.stream, upstream, up, down).await,
             )
         });
     }
@@ -246,7 +248,12 @@ where
                     return Relayed::default();
                 }
             };
-            handle_splice_result(flow_id, destination, splice(flow.stream, upstream).await)
+            let (up, down) = task_supervisor.metrics().byte_counters();
+            handle_splice_result(
+                flow_id,
+                destination,
+                splice_counted(flow.stream, upstream, up, down).await,
+            )
         });
     }
 }
@@ -333,6 +340,8 @@ pub struct Metrics {
     failed: AtomicU64,
     exhausted: AtomicU64,
     panicked: AtomicU64,
+    to_upstream: AtomicU64,
+    to_client: AtomicU64,
 }
 
 impl Metrics {
@@ -343,6 +352,10 @@ impl Metrics {
     /// without a match on a string.
     pub(crate) fn bump(&self, counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn byte_counters(&self) -> (&AtomicU64, &AtomicU64) {
+        (&self.to_upstream, &self.to_client)
     }
 
     pub(crate) fn record_exhaustion(&self) {
@@ -363,6 +376,8 @@ impl Metrics {
             failed: self.failed.load(Ordering::Relaxed),
             exhausted: self.exhausted.load(Ordering::Relaxed),
             panicked: self.panicked.load(Ordering::Relaxed),
+            to_upstream: self.to_upstream.load(Ordering::Relaxed),
+            to_client: self.to_client.load(Ordering::Relaxed),
         }
     }
 }
@@ -380,6 +395,10 @@ pub struct ServeStats {
     pub exhausted: u64,
     /// Flow tasks that ended by panicking.
     pub panicked: u64,
+    /// Cumulative bytes read from ingress clients and sent to upstreams.
+    pub to_upstream: u64,
+    /// Cumulative bytes read from upstreams and written back to clients.
+    pub to_client: u64,
 }
 
 /// Test-only joined composition of the TCP loop and a datagram relay.

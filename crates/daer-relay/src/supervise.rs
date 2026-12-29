@@ -45,9 +45,10 @@
 //! both — during shutdown the counter stops being read, and claiming a finer
 //! distinction would be claiming something the code does not know.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
@@ -65,6 +66,12 @@ pub struct Supervisor {
 }
 
 #[derive(Debug)]
+struct ActiveFlowHandle {
+    abort: tokio::task::AbortHandle,
+    closed_by_control: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
 struct Inner {
     flows: AtomicUsize,
     peak: AtomicUsize,
@@ -76,6 +83,8 @@ struct Inner {
     /// Notified when `flows` reaches zero.
     idle: Notify,
     metrics: Metrics,
+    /// Live tracked flow abort handles, bounded by `capacity`.
+    active: Mutex<HashMap<daer_observe::FlowId, ActiveFlowHandle>>,
 }
 
 impl Supervisor {
@@ -95,6 +104,7 @@ impl Supervisor {
                 shutting_down: AtomicBool::new(false),
                 idle: Notify::new(),
                 metrics: Metrics::default(),
+                active: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -178,19 +188,78 @@ impl Supervisor {
             return;
         };
         self.inner.peak.fetch_max(previous + 1, Ordering::Relaxed);
+        let closed_by_control = Arc::new(AtomicBool::new(false));
         let guard = FlowGuard {
             inner: Arc::clone(&self.inner),
             flow_id,
+            closed_by_control: Arc::clone(&closed_by_control),
             completed: false,
         };
-        tokio::spawn(async move {
+        let task = async move {
             let mut guard = guard;
             let relayed = flow.await;
             // Reaching here means the task body ran to completion; the flag is what
             // separates a finished flow from one that ended abnormally.
             guard.completed = true;
             relayed
-        });
+        };
+        if let Some(id) = flow_id {
+            // Register the abort handle while holding the short mutex so `FlowGuard::drop`
+            // cannot run `remove` before `insert` completes.
+            let mut active = self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let handle = tokio::spawn(task);
+            active.insert(
+                id,
+                ActiveFlowHandle {
+                    abort: handle.abort_handle(),
+                    closed_by_control,
+                },
+            );
+        } else {
+            tokio::spawn(task);
+        }
+    }
+
+    /// Cleanly aborts one tracked flow without counting it as a panic.
+    ///
+    /// Returns `true` if `flow_id` was currently running and signalled to stop.
+    #[must_use]
+    pub fn close_flow(&self, flow_id: daer_observe::FlowId) -> bool {
+        let handle = self
+            .inner
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&flow_id);
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle.closed_by_control.store(true, Ordering::Release);
+        handle.abort.abort();
+        true
+    }
+
+    /// Cleanly aborts every tracked flow in `flow_ids`, returning how many were active.
+    #[must_use]
+    pub fn close_flows(&self, flow_ids: &[daer_observe::FlowId]) -> usize {
+        let handles: Vec<ActiveFlowHandle> = {
+            let mut active = self
+                .inner
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            flow_ids.iter().filter_map(|id| active.remove(id)).collect()
+        };
+        let count = handles.len();
+        for handle in handles {
+            handle.closed_by_control.store(true, Ordering::Release);
+            handle.abort.abort();
+        }
+        count
     }
 
     /// Ceiling, peak occupancy and refusals at the supervisor, independent of OS accept errors.
@@ -262,13 +331,30 @@ impl Default for Supervisor {
 struct FlowGuard {
     inner: Arc<Inner>,
     flow_id: Option<daer_observe::FlowId>,
+    closed_by_control: Arc<AtomicBool>,
     completed: bool,
 }
 
 impl Drop for FlowGuard {
     fn drop(&mut self) {
+        if let Some(id) = self.flow_id {
+            self.inner
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
+        }
         if !self.completed {
-            if self.inner.shutting_down.load(Ordering::Acquire) && !std::thread::panicking() {
+            if self.closed_by_control.load(Ordering::Acquire) && !std::thread::panicking() {
+                if let Some(flow_id) = self.flow_id {
+                    daer_observe::debug!(
+                        daer_observe::EventCode::FlowClosedByControl,
+                        flow_id = %flow_id,
+                        "flow closed by administrative control"
+                    );
+                }
+            } else if self.inner.shutting_down.load(Ordering::Acquire) && !std::thread::panicking()
+            {
                 if let Some(flow_id) = self.flow_id {
                     daer_observe::debug!(
                         daer_observe::EventCode::FlowShutdownAborted,
@@ -515,5 +601,25 @@ mod tests {
             started.elapsed()
         );
         supervisor.begin_shutdown();
+    }
+
+    #[tokio::test]
+    async fn close_flow_aborts_live_task_without_counting_as_panic() {
+        let supervisor = Supervisor::new();
+        let id = daer_observe::FlowId::new(99);
+        supervisor.spawn_tracked(id, std::future::pending());
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.in_flight(), 1);
+        assert!(!supervisor.close_flow(daer_observe::FlowId::new(100)));
+        assert!(supervisor.close_flow(id));
+        tokio::time::timeout(Duration::from_secs(2), supervisor.drain())
+            .await
+            .expect("closed flow drains promptly");
+        assert_eq!(supervisor.in_flight(), 0);
+        assert_eq!(
+            supervisor.metrics().snapshot().panicked,
+            0,
+            "control-initiated flow closure must not inflate panicked"
+        );
     }
 }

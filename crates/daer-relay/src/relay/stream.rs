@@ -19,9 +19,12 @@
 //! background task to leak and no shutdown flag to race with.
 
 use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 
 /// What a finished relay moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +50,106 @@ impl Relayed {
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.to_upstream == 0 && self.to_client == 0
+    }
+}
+
+/// Splices two halves until both directions have seen EOF, updating atomic byte
+/// counters incrementally as bytes move so long-lived streams report live throughput.
+///
+/// # Errors
+///
+/// Returns the first I/O error from either direction. A half-close is not an
+/// error: it is the normal way a direction ends.
+pub async fn splice_counted<C, U>(
+    client: C,
+    upstream: U,
+    to_upstream: &AtomicU64,
+    to_client: &AtomicU64,
+) -> io::Result<Relayed>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    let mut client = CountedStream {
+        inner: client,
+        read_bytes: to_upstream,
+        written_bytes: to_client,
+    };
+    let mut upstream = upstream;
+    let (to_upstream, to_client) = copy_bidirectional(&mut client, &mut upstream).await?;
+    Ok(Relayed {
+        to_upstream,
+        to_client,
+        elapsed: started.elapsed(),
+    })
+}
+
+struct CountedStream<'a, S> {
+    inner: S,
+    read_bytes: &'a AtomicU64,
+    written_bytes: &'a AtomicU64,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountedStream<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let delta = buf.filled().len().saturating_sub(before);
+            if delta > 0 {
+                self.read_bytes.fetch_add(delta as u64, Ordering::Relaxed);
+            }
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountedStream<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = &poll
+            && *written > 0
+        {
+            self.written_bytes
+                .fetch_add(*written as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(written)) = &poll
+            && *written > 0
+        {
+            self.written_bytes
+                .fetch_add(*written as u64, Ordering::Relaxed);
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -144,5 +247,38 @@ mod tests {
     fn an_idle_relay_is_reported_as_empty() {
         assert!(Relayed::default().is_empty());
         assert_eq!(Relayed::default().total(), 0);
+    }
+
+    #[tokio::test]
+    async fn splice_counted_updates_atomics_before_eof() {
+        use std::sync::Arc;
+
+        let (mut client, client_relay) = duplex(64);
+        let (mut upstream, upstream_relay) = duplex(64);
+        let up = Arc::new(AtomicU64::new(0));
+        let down = Arc::new(AtomicU64::new(0));
+        let up_task = Arc::clone(&up);
+        let down_task = Arc::clone(&down);
+
+        let relay = tokio::spawn(async move {
+            splice_counted(client_relay, upstream_relay, &up_task, &down_task).await
+        });
+
+        client.write_all(b"hello-world").await.expect("write");
+        let mut buf = [0u8; 11];
+        upstream.read_exact(&mut buf).await.expect("read");
+        assert_eq!(up.load(Ordering::Relaxed), 11);
+        assert_eq!(down.load(Ordering::Relaxed), 0);
+
+        upstream.write_all(b"reply!").await.expect("write");
+        let mut rbuf = [0u8; 6];
+        client.read_exact(&mut rbuf).await.expect("read");
+        assert_eq!(down.load(Ordering::Relaxed), 6);
+
+        drop(client);
+        drop(upstream);
+        let relayed = relay.await.expect("joins").expect("relays");
+        assert_eq!(relayed.to_upstream, 11);
+        assert_eq!(relayed.to_client, 6);
     }
 }

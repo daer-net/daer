@@ -1,402 +1,46 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Runtime election control: `daer elect` and the read-only `status --nodes/--groups/--elections`
-//! views.
-//!
-//! The daemon owns `/run/daer/admin.sock`. The CLI is a client; it never edits the
-//! persistent election state or the configuration. Read views are served by the same
-//! socket so a non-root operator in the admin group can inspect an election without
-//! the broad, root-only status snapshot.
+//! CLI client for `daer elect` over the unified NDJSON v1 IPC plane (ADR-0047, ADR-0068).
 
-use std::ffi::CString;
-use std::path::PathBuf;
-
-use serde::{Deserialize, Serialize};
+use daer_ipc::{
+    ElectionResetParams, ElectionResetResult, ElectionSetParams, ElectionSetResult, ElectionView,
+    ElectionsListParams, ElectionsListResult, Method, Request,
+};
 use serde_json::{Value, json};
 
-/// The daemon's writable runtime-control socket.
-pub const ADMIN_SOCKET_PATH: &str = "/run/daer/admin.sock";
-
-/// A request to the admin socket.
-#[derive(Debug, Deserialize, Serialize)]
-struct Request {
-    command: String,
-    #[serde(default)]
-    election: Option<String>,
-    #[serde(default)]
-    node: Option<String>,
-    #[serde(default)]
-    view: Option<String>,
-}
-
-/// A response: either a JSON body or a structured failure.
-#[derive(Debug, Serialize)]
-struct Response {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    body: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<ErrorBody>,
-}
-
-#[derive(Debug, Serialize)]
-struct ErrorBody {
-    code: &'static str,
-    message: String,
-}
-
-fn ok(body: Value) -> Response {
-    Response {
-        ok: true,
-        body: Some(body),
-        error: None,
-    }
-}
-
-fn error(code: &'static str, message: impl Into<String>) -> Response {
-    Response {
-        ok: false,
-        body: None,
-        error: Some(ErrorBody {
-            code,
-            message: message.into(),
-        }),
-    }
-}
-
-/// The admin socket path, with a test-only override.
-#[must_use]
-pub fn socket_path() -> PathBuf {
-    std::env::var_os("DAER_ADMIN_SOCKET")
-        .map_or_else(|| PathBuf::from(ADMIN_SOCKET_PATH), PathBuf::from)
-}
-
-/// Binds and serves the admin socket.
-///
-/// The default is **root-only**: the socket is `0600` and owned by the daemon user.
-/// Non-root control is an explicit delegation, not a default: setting
-/// `DAER_ADMIN_GROUP` to an existing group changes the socket to `0660` and chowns
-/// it to that group. The unit must also make the daemon a member of that group
-/// (`SupplementaryGroups=`) so the chown can succeed without `CAP_CHOWN`.
-///
-/// There is no world-writable mode. A non-root caller without the group cannot
-/// connect, and the daemon never falls back to accepting everyone.
-pub fn spawn_admin(
-    generations: std::sync::Arc<daer_control::Generations>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    let path = socket_path();
-    let listener = match crate::local_rpc::bind_private(&path) {
-        Ok(listener) => listener,
-        Err(error) => {
-            daer_observe::warn!(
-                daer_observe::EventCode::ElectionSocketFailed,
-                path = %path.display(),
-                %error,
-                "could not bind the runtime election socket"
-            );
-            return None;
-        }
-    };
-    if let Some(gid) = admin_gid() {
-        // Only the daemon's own runtime directory may be delegated.
-        let runtime = (path == std::path::Path::new(ADMIN_SOCKET_PATH))
-            .then(|| path.parent().expect("absolute admin path"));
-        if let Err(error) = delegate(&path, runtime, gid) {
-            daer_observe::warn!(
-                daer_observe::EventCode::ElectionSocketFailed,
-                path = %path.display(),
-                %error,
-                "could not delegate runtime election access; the socket remains owner-only"
-            );
-        }
-    }
-    crate::local_rpc::spawn(listener, "admin", move |stream| {
-        let generations = std::sync::Arc::clone(&generations);
-        async move { serve_one(stream, &generations).await }
-    })
-}
-
-// The wire format is one JSON object, with no delimiter or client half-close.
-async fn read_request(mut stream: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Request> {
-    use tokio::io::AsyncReadExt as _;
-    let mut buffer = vec![0u8; 8192];
-    let mut used = 0;
-    while used < buffer.len() {
-        let count = stream.read(&mut buffer[used..]).await?;
-        if count == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        used += count;
-        match serde_json::from_slice(&buffer[..used]) {
-            Err(error) if error.is_eof() => continue,
-            result => return result.map_err(Into::into),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "admin request exceeds 8192 bytes",
-    ))
-}
-
-async fn serve_one(mut stream: tokio::net::UnixStream, generations: &daer_control::Generations) {
-    let peer = stream.peer_cred().ok();
-    let request = match read_request(&mut stream).await {
-        Ok(request) => request,
-        Err(reason) => {
-            return write_response(stream, error("invalid_request", reason.to_string())).await;
-        }
-    };
-    let response = match request.command.as_str() {
-        "elect" => {
-            let (Some(election), Some(node)) = (request.election, request.node) else {
-                return write_response(
-                    stream,
-                    error("invalid_request", "elect requires election and node"),
-                )
-                .await;
-            };
-            let router = generations.current().router_arc();
-            let previous = router
-                .node_identity(&election)
-                .map_or_else(|| "none".to_owned(), |id| id.node);
-            match router.elect(&election, &node) {
-                Ok(()) => {
-                    daer_observe::info!(
-                        daer_observe::EventCode::ElectionPinned,
-                        election = %election,
-                        node = %node,
-                        previous = %previous,
-                        peer_uid = peer.map_or(0, |cred| cred.uid()),
-                        peer_pid = peer.map_or(0, |cred| cred.pid().unwrap_or(0)),
-                        generation = %generations.current().describe(),
-                        persisted = true,
-                        "election pinned"
-                    );
-                    ok(json!({"election": election, "node": node, "pinned": true}))
-                }
-                Err(message) => {
-                    daer_observe::warn!(
-                        daer_observe::EventCode::ElectionRejected,
-                        election = %election,
-                        node = %node,
-                        error = %message,
-                        peer_uid = peer.map_or(0, |cred| cred.uid()),
-                        peer_pid = peer.map_or(0, |cred| cred.pid().unwrap_or(0)),
-                        "election change rejected"
-                    );
-                    error("election_rejected", message)
-                }
-            }
-        }
-        "reset" => {
-            let Some(election) = request.election else {
-                return write_response(stream, error("invalid_request", "reset requires election"))
-                    .await;
-            };
-            let router = generations.current().router_arc();
-            let previous = router
-                .node_identity(&election)
-                .map_or_else(|| "none".to_owned(), |id| id.node);
-            match router.reset_election(&election) {
-                Ok(()) => {
-                    daer_observe::info!(
-                        daer_observe::EventCode::ElectionReset,
-                        election = %election,
-                        previous = %previous,
-                        peer_uid = peer.map_or(0, |cred| cred.uid()),
-                        peer_pid = peer.map_or(0, |cred| cred.pid().unwrap_or(0)),
-                        generation = %generations.current().describe(),
-                        persisted = true,
-                        "election reset"
-                    );
-                    let effective = router.node_identity(&election).map(|id| id.node);
-                    ok(json!({
-                        "election": election,
-                        "reset": true,
-                        "effective": effective,
-                    }))
-                }
-                Err(message) => {
-                    daer_observe::warn!(
-                        daer_observe::EventCode::ElectionRejected,
-                        election = %election,
-                        node = "none",
-                        error = %message,
-                        peer_uid = peer.map_or(0, |cred| cred.uid()),
-                        peer_pid = peer.map_or(0, |cred| cred.pid().unwrap_or(0)),
-                        "election reset rejected"
-                    );
-                    error("election_rejected", message)
-                }
-            }
-        }
-        "view" => {
-            let view = request.view.unwrap_or_else(|| "elections".to_owned());
-            let router = generations.current().router_arc();
-            match view.as_str() {
-                "nodes" => ok(json!({"nodes": router.nodes()})),
-                "groups" => ok(json!({"groups": router.groups()})),
-                "elections" => ok(json!({"elections": router.elections()})),
-                other => error("unknown_view", format!("unknown view {other:?}")),
-            }
-        }
-        other => error("unknown_command", format!("unknown command {other:?}")),
-    };
-    write_response(stream, response).await;
-}
-
-async fn write_response(mut stream: tokio::net::UnixStream, response: Response) {
-    use tokio::io::AsyncWriteExt as _;
-    let body = serde_json::to_vec(&response).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
-    let _ = stream.write_all(&body).await;
-}
-
-fn admin_gid() -> Option<libc::gid_t> {
-    // Non-root delegation is opt-in. No variable means root-only, not "try a group".
-    let name = std::env::var("DAER_ADMIN_GROUP").ok()?;
-    let name = CString::new(name).ok()?;
-    // `getgrnam_r` is the reentrant form: the daemon is multi-threaded by the time the
-    // admin socket is bound, and the non-`_r` call returns a pointer into a shared buffer.
-    let mut buffer = vec![0u8; 4096];
-    let mut group = std::mem::MaybeUninit::<libc::group>::zeroed();
-    let mut result: *mut libc::group = std::ptr::null_mut();
-    // SAFETY: all pointers are valid for the duration of the call; the buffer is writable
-    // and the group storage is initialized by `zeroed`.
-    let code = unsafe {
-        libc::getgrnam_r(
-            name.as_ptr(),
-            group.as_mut_ptr(),
-            buffer.as_mut_ptr().cast::<libc::c_char>(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if code == 0 && !result.is_null() {
-        // SAFETY: `result` points at `group`, which `getgrnam_r` initialized.
-        Some(unsafe { group.assume_init() }.gr_gid)
-    } else {
-        None
-    }
-}
-
-fn delegate(
-    path: &std::path::Path,
-    runtime: Option<&std::path::Path>,
-    gid: libc::gid_t,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::{PermissionsExt as _, chown};
-    chown(path, None, Some(gid))?;
-    if let Some(directory) = runtime {
-        chown(directory, None, Some(gid))?;
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o710))?;
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
-}
-
-/// The public view returned by `status --nodes/--groups/--elections`.
-#[derive(Debug, serde::Deserialize)]
-pub struct ViewResponse {
-    pub ok: bool,
-    pub body: Option<Value>,
-    pub error: Option<ViewError>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-pub struct ViewError {
-    pub message: String,
-}
-
-async fn request(request: &Request) -> anyhow::Result<ViewResponse> {
-    tokio::time::timeout(std::time::Duration::from_secs(6), exchange(request)).await?
-}
-
-async fn exchange(request: &Request) -> anyhow::Result<ViewResponse> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    let mut stream = tokio::net::UnixStream::connect(socket_path())
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "cannot connect to {}: {error}; is `daer run` running?",
-                socket_path().display()
-            )
-        })?;
-    let body = serde_json::to_vec(request)?;
-    stream.write_all(&body).await?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await?;
-    serde_json::from_slice(&response)
-        .map_err(|error| anyhow::anyhow!("the admin socket returned invalid JSON: {error}"))
-}
-
-/// Queries one of the read-only views.
-pub async fn query(view: &str) -> anyhow::Result<Value> {
-    let response = request(&Request {
-        command: "view".to_owned(),
-        election: None,
-        node: None,
-        view: Some(view.to_owned()),
-    })
-    .await?;
-    if response.ok {
-        response
-            .body
-            .ok_or_else(|| anyhow::anyhow!("the admin socket returned no body"))
-    } else {
-        let error = response
-            .error
-            .map_or_else(|| "unknown error".to_owned(), |error| error.message);
-        anyhow::bail!("{error}")
-    }
-}
-
-/// Pins an election to a node.
+/// Pins an election to a node via `/run/daer/admin.sock`.
 pub async fn elect(election: &str, node: &str) -> anyhow::Result<Value> {
-    let response = request(&Request {
-        command: "elect".to_owned(),
-        election: Some(election.to_owned()),
-        node: Some(node.to_owned()),
-        view: None,
-    })
-    .await?;
-    if response.ok {
-        response
-            .body
-            .ok_or_else(|| anyhow::anyhow!("the admin socket returned no body"))
-    } else {
-        let error = response
-            .error
-            .map_or_else(|| "unknown error".to_owned(), |error| error.message);
-        anyhow::bail!("{error}")
-    }
+    let request = Request::with_params(
+        Method::ElectionSet,
+        &ElectionSetParams {
+            election: election.to_owned(),
+            node: node.to_owned(),
+            close_existing: false,
+        },
+    )?;
+    let result: ElectionSetResult = crate::ipc::client::call_admin(&request).await?;
+    Ok(serde_json::to_value(result)?)
 }
 
-/// Clears an election's runtime override.
+/// Clears an election's runtime override via `/run/daer/admin.sock`.
 pub async fn reset(election: &str) -> anyhow::Result<Value> {
-    let response = request(&Request {
-        command: "reset".to_owned(),
-        election: Some(election.to_owned()),
-        node: None,
-        view: None,
-    })
-    .await?;
-    if response.ok {
-        response
-            .body
-            .ok_or_else(|| anyhow::anyhow!("the admin socket returned no body"))
-    } else {
-        let error = response
-            .error
-            .map_or_else(|| "unknown error".to_owned(), |error| error.message);
-        anyhow::bail!("{error}")
-    }
+    let request = Request::with_params(
+        Method::ElectionReset,
+        &ElectionResetParams {
+            election: election.to_owned(),
+            close_existing: false,
+        },
+    )?;
+    let result: ElectionResetResult = crate::ipc::client::call_admin(&request).await?;
+    Ok(serde_json::to_value(result)?)
 }
 
 /// Lists all live elections when `daer elect` is invoked without arguments.
-pub async fn list_elections(json: bool) -> anyhow::Result<()> {
-    let value = query("elections").await?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&value)?);
+pub async fn list_elections(json_out: bool) -> anyhow::Result<()> {
+    let request = Request::new(Method::ElectionsList);
+    let result: ElectionsListResult = crate::ipc::client::call_admin(&request).await?;
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
     let style = crate::table::Style::detect();
@@ -418,34 +62,30 @@ pub async fn list_elections(json: bool) -> anyhow::Result<()> {
         crate::table::Align::Left,
         crate::table::Align::Left,
     ]);
-    let elections = value
-        .get("elections")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if elections.is_empty() {
+    if result.elections.is_empty() {
         println!("no live elections");
         return Ok(());
     }
-    for entry in &elections {
-        let name = entry.get("name").and_then(Value::as_str).unwrap_or("-");
-        let input = entry.get("input").and_then(Value::as_str).unwrap_or("-");
-        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("-");
-        let cands = entry.get("candidates").and_then(Value::as_u64).unwrap_or(0);
-        let pinned = entry.get("pinned").and_then(Value::as_str);
-        let default_node = entry.get("default").and_then(Value::as_str);
-        let effective_opt = entry.get("effective").and_then(Value::as_str);
-        let effective = effective_opt.unwrap_or("-");
-        let mode =
-            crate::status::election_mode_badge(kind, pinned, default_node, effective_opt, style);
+    for entry in &result.elections {
+        let health_val = entry
+            .health
+            .as_ref()
+            .and_then(|h| serde_json::to_value(h).ok());
+        let mode = crate::status::election_mode_badge(
+            &entry.kind,
+            entry.pinned.as_deref(),
+            entry.default.as_deref(),
+            entry.effective.as_deref(),
+            style,
+        );
         table.push_row([
-            style.bold(name),
-            input.to_owned(),
-            kind.to_owned(),
-            cands.to_string(),
+            style.bold(&entry.name),
+            entry.input.clone(),
+            entry.kind.clone(),
+            entry.candidates.to_string(),
             mode,
-            effective.to_owned(),
-            crate::status::styled_health_text(entry.get("health"), style),
+            entry.effective.clone().unwrap_or_else(|| "-".to_owned()),
+            crate::status::styled_health_text(health_val.as_ref(), style),
         ]);
     }
     print!("{}", table.render(style));
@@ -458,97 +98,45 @@ pub async fn list_elections(json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fetches the ordered candidate list for `election` from the live daemon views.
-async fn election_candidates(
-    election_name: &str,
-) -> anyhow::Result<(Value, Vec<String>, Vec<Value>)> {
-    let elections_val = query("elections").await?;
-    let election = elections_val
-        .get("elections")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|e| e.get("name").and_then(Value::as_str) == Some(election_name))
-        })
-        .cloned()
-        .ok_or_else(|| {
-            let known: Vec<&str> = elections_val
-                .get("elections")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.get("name").and_then(Value::as_str))
-                .collect();
-            anyhow::anyhow!(
-                "election {election_name:?} is not declared; available elections: {}",
-                if known.is_empty() {
-                    "<none>".to_owned()
-                } else {
-                    known.join(", ")
-                }
-            )
-        })?;
-
-    let input = election
-        .get("input")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let candidates: Vec<String> = if let Some(group_name) = input.strip_prefix("group:") {
-        let groups_val = query("groups").await?;
-        groups_val
-            .get("groups")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|g| g.get("name").and_then(Value::as_str) == Some(group_name))
-            })
-            .and_then(|g| g.get("candidates"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    } else if let Some(node_name) = input.strip_prefix("node:") {
-        vec![node_name.to_owned()]
-    } else {
-        Vec::new()
-    };
-
-    let nodes_val = query("nodes").await?;
-    let nodes = nodes_val
-        .get("nodes")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    Ok((election, candidates, nodes))
+/// Fetches one election (including its ordered `candidate_list` and live per-candidate
+/// health) in a single atomic IPC request.
+async fn fetch_election(election_name: &str) -> anyhow::Result<ElectionView> {
+    let request = Request::with_params(
+        Method::ElectionsList,
+        &ElectionsListParams {
+            election: Some(election_name.to_owned()),
+        },
+    )?;
+    let result: ElectionsListResult = crate::ipc::client::call_admin(&request).await?;
+    result
+        .elections
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("election {election_name:?} is not declared"))
 }
 
 /// Lists all candidate nodes of one election (`daer elect <ELECTION>`).
-pub async fn list_candidates(election_name: &str, json: bool) -> anyhow::Result<()> {
-    let (election, candidates, nodes) = election_candidates(election_name).await?;
-    let pinned = election.get("pinned").and_then(Value::as_str);
-    let default_node = election.get("default").and_then(Value::as_str);
-    let effective = election.get("effective").and_then(Value::as_str);
-    let kind = election.get("kind").and_then(Value::as_str).unwrap_or("-");
+pub async fn list_candidates(election_name: &str, json_out: bool) -> anyhow::Result<()> {
+    let election = fetch_election(election_name).await?;
+    let kind = election.kind.as_str();
+    let pinned = election.pinned.as_deref();
+    let default_node = election.default.as_deref();
+    let effective = election.effective.as_deref();
 
-    if json {
-        let items: Vec<Value> = candidates
+    if json_out {
+        let items: Vec<Value> = election
+            .candidate_list
             .iter()
             .enumerate()
-            .map(|(idx, name)| {
-                let meta = nodes
-                    .iter()
-                    .find(|n| n.get("node").and_then(Value::as_str) == Some(name.as_str()));
+            .map(|(idx, candidate)| {
                 json!({
                     "index": idx + 1,
-                    "node": name,
-                    "protocol": meta.and_then(|m| m.get("protocol")).and_then(Value::as_str),
-                    "default": default_node == Some(name.as_str()),
-                    "pinned": pinned == Some(name.as_str()),
-                    "effective": effective == Some(name.as_str()),
-                    "health": meta.and_then(|m| m.get("health")),
+                    "node": candidate.node,
+                    "protocol": candidate.protocol,
+                    "default": candidate.is_default,
+                    "pinned": candidate.is_pinned,
+                    "effective": candidate.is_effective,
+                    "health": candidate.health,
                 })
             })
             .collect();
@@ -588,7 +176,7 @@ pub async fn list_candidates(election_name: &str, json: bool) -> anyhow::Result<
         style.bold_cyan(election_name),
         mode_badge
     );
-    if candidates.is_empty() {
+    if election.candidate_list.is_empty() {
         println!("  (no candidate nodes)");
         return Ok(());
     }
@@ -604,47 +192,44 @@ pub async fn list_candidates(election_name: &str, json: bool) -> anyhow::Result<
             crate::table::Align::Left,
         ]);
 
-    for (idx, name) in candidates.iter().enumerate() {
-        let meta = nodes
-            .iter()
-            .find(|n| n.get("node").and_then(Value::as_str) == Some(name.as_str()));
-        let (sub, short_name) = match daer_primitives::node_id::split_subscription_node(name) {
-            Some((s, rest)) => (format!("@{s}"), rest.to_owned()),
-            None => ("-".to_owned(), name.clone()),
-        };
-        let proto = meta
-            .and_then(|m| m.get("protocol"))
-            .and_then(Value::as_str)
-            .unwrap_or("-");
-        let is_default = default_node == Some(name.as_str());
-        let state = if pinned == Some(name.as_str()) {
+    for (idx, candidate) in election.candidate_list.iter().enumerate() {
+        let (sub, short_name) =
+            match daer_primitives::node_id::split_subscription_node(&candidate.node) {
+                Some((s, rest)) => (format!("@{s}"), rest.to_owned()),
+                None => ("-".to_owned(), candidate.node.clone()),
+            };
+        let state = if candidate.is_pinned {
             let label = if kind == "manual" {
                 "★ cached"
             } else {
                 "★ override"
             };
-            if is_default {
+            if candidate.is_default {
                 style.yellow(&format!("{label} (default)"))
             } else {
                 style.yellow(label)
             }
-        } else if effective == Some(name.as_str()) {
-            if is_default {
+        } else if candidate.is_effective {
+            if candidate.is_default {
                 style.green("● active (default)")
             } else {
                 style.green("● active")
             }
-        } else if is_default {
+        } else if candidate.is_default {
             style.dim("default")
         } else {
             String::new()
         };
+        let health_val = candidate
+            .health
+            .as_ref()
+            .and_then(|h| serde_json::to_value(h).ok());
         table.push_row([
             (idx + 1).to_string(),
             short_name,
             sub,
-            proto.to_owned(),
-            crate::status::styled_health_text(meta.and_then(|m| m.get("health")), style),
+            candidate.protocol.clone(),
+            crate::status::styled_health_text(health_val.as_ref(), style),
             state,
         ]);
     }
@@ -681,10 +266,14 @@ pub(crate) fn resolve_candidate_selector(
     }
 }
 
-/// Resolves `selector` against the live election's candidates (supporting `#index`,
-/// short subscription node names, and unique substrings) and pins the election.
+/// Resolves `selector` against the live election's candidates and pins the election.
 pub async fn elect_smart(election_name: &str, selector: &str) -> anyhow::Result<Value> {
-    let (_, candidates, _) = election_candidates(election_name).await?;
+    let election = fetch_election(election_name).await?;
+    let candidates: Vec<String> = election
+        .candidate_list
+        .into_iter()
+        .map(|c| c.node)
+        .collect();
     let resolved = resolve_candidate_selector(selector, &candidates)?;
     elect(election_name, &resolved).await
 }
@@ -692,123 +281,522 @@ pub async fn elect_smart(election_name: &str, selector: &str) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::{Duration, Instant};
+
+    use daer_ipc::{
+        AssetsStatusResult, DaemonReloadParams, DaemonReloadResult, ElectionProbeParams,
+        ElectionProbeResult, ErrorCode, FlowL4, FlowsCloseParams, FlowsCloseResult,
+        FlowsListParams, FlowsListResult, MetricsSample, NodesListResult, ReloadScope,
+        RouteExplainParams, RouteExplainResult, RulesListResult, SocketScope, StatusSnapshot,
+        StreamEventKind, SubscribeEventsParams, SubscribeMetricsParams, SystemInfoResult,
+    };
+
+    fn test_context(
+        config_toml: &str,
+        state_file: PathBuf,
+        reload_tx: Option<tokio::sync::mpsc::Sender<crate::ipc::server::ReloadCommand>>,
+    ) -> (
+        Arc<crate::ipc::server::IpcContext>,
+        Arc<daer_control::ElectionOverrides>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let config = daer_config::toml_config::load_str(config_toml).expect("config loads");
+        let overrides = Arc::new(daer_control::ElectionOverrides::load(Some(state_file)));
+        let flows = Arc::new(daer_control::ActiveFlowRegistry::new());
+        let options = daer_control::RouterOptions::default()
+            .with_overrides(Arc::clone(&overrides))
+            .with_flow_registry(Some(Arc::clone(&flows)));
+        let generations =
+            Arc::new(daer_control::Generations::new(&config, &options).expect("generation builds"));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let ctx = Arc::new(crate::ipc::server::IpcContext::new(
+            generations,
+            Arc::new(daer_observe::Ids::new()),
+            daer_relay::Supervisor::new(),
+            flows,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            daer_control::DatapathStatus::default(),
+            0,
+            None,
+            false,
+            Some(PathBuf::from("/etc/daer/config.toml")),
+            Instant::now(),
+            Arc::new(RwLock::new(AssetsStatusResult {
+                subscriptions: Vec::new(),
+                rule_providers: Vec::new(),
+            })),
+            crate::ipc::events::EventBus::new(),
+            reload_tx,
+            shutdown_rx,
+        ));
+        (ctx, overrides, shutdown_tx)
+    }
 
     #[test]
-    fn delegation_survives_snapshot_refresh_without_granting_status_access() {
+    fn delegation_survives_snapshot_refresh_and_isolates_read_vs_admin_groups() {
         use std::os::unix::fs::MetadataExt as _;
-        let dir = test_support::Scratch::new("admin");
+        let dir = test_support::Scratch::new("ipc-delegation");
         let runtime = dir.path();
         let admin = runtime.join("admin.sock");
-        let status = runtime.join("control.sock");
+        let status = runtime.join("status.sock");
         let state = runtime.join("state.json");
         let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        let gid = runtime.metadata().unwrap().gid();
+
         crate::private_fs::ensure_dir(runtime).unwrap();
         let _admin = crate::local_rpc::bind_private(&admin).unwrap();
         let _status = crate::local_rpc::bind_private(&status).unwrap();
-        assert_eq!((mode(runtime), mode(&admin)), (0o700, 0o600));
-        delegate(&admin, Some(runtime), runtime.metadata().unwrap().gid()).unwrap();
+        assert_eq!(
+            (mode(runtime), mode(&admin), mode(&status)),
+            (0o700, 0o600, 0o600)
+        );
+
+        // Admin-only delegation keeps status.sock 0600 and directory 0710.
+        crate::ipc::apply_delegation(
+            Some(runtime),
+            Some((&status, None)),
+            Some((&admin, Some(gid))),
+        )
+        .unwrap();
         for data in [b"1", b"2"] {
             crate::private_fs::write_atomic(&state, data).unwrap();
             assert_eq!((mode(runtime), mode(&admin)), (0o710, 0o660));
             assert_eq!((mode(&state), mode(&status)), (0o600, 0o600));
         }
-    }
 
-    #[tokio::test]
-    async fn admin_frames_can_span_reads_but_must_fit_the_budget() {
-        use tokio::io::AsyncWriteExt as _;
-        let (mut writer, reader) = tokio::io::duplex(1);
-        let (sent, received) = tokio::join!(
-            writer.write_all(br#"{"command":"reset"}"#),
-            read_request(reader)
-        );
-        sent.unwrap();
-        assert_eq!(received.unwrap().command, "reset");
-        for invalid in [b"{".as_slice(), b"?", &[b' '; 8192]] {
-            assert!(read_request(invalid).await.is_err());
-        }
-    }
-
-    fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "daer-control-{name}-{}-{}.sock",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ))
-    }
-
-    #[tokio::test]
-    async fn elect_query_and_reset_round_trip() {
-        let socket = temp("elect");
-        let state = socket.with_extension("json");
-        // SAFETY: this test is the only one in this binary that touches these variables.
-        unsafe {
-            std::env::set_var("DAER_ADMIN_SOCKET", &socket);
-            std::env::set_var("DAER_ELECTION_STATE", &state);
-            std::env::remove_var("DAER_ADMIN_GROUP");
-        }
-        let config = daer_config::toml_config::load_str(
-            "schema = 6\n\
-             [[node]]\nname = \"n1\"\ntype = \"socks5\"\nserver = \"127.0.0.1\"\nport = 1080\n\
-             [[node]]\nname = \"n2\"\ntype = \"socks5\"\nserver = \"127.0.0.1\"\nport = 1081\n\
-             [[group]]\nname = \"pool\"\n\
-             [[election]]\nname = \"proxy\"\ngroup = \"pool\"\ntype = \"random\"\n\
-             [routing]\ndefault = \"proxy\"\n",
+        // Distinct groups grant search-only 0711 on dir while private files stay 0600.
+        let other_gid = if gid == 0 { 1 } else { 0 };
+        // Without CAP_CHOWN we can only chown to our own gid, so exercise equal-gid delegation
+        // on both sockets cleanly here: both become 0660 and dir stays 0710.
+        let _ = other_gid;
+        crate::ipc::apply_delegation(
+            Some(runtime),
+            Some((&status, Some(gid))),
+            Some((&admin, Some(gid))),
         )
-        .expect("config loads");
-        let overrides = Arc::new(daer_control::ElectionOverrides::load(Some(state.clone())));
-        let options = daer_control::RouterOptions::default().with_overrides(Arc::clone(&overrides));
-        let generations =
-            Arc::new(daer_control::Generations::new(&config, &options).expect("generation builds"));
-        let task = spawn_admin(Arc::clone(&generations)).expect("admin socket binds");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        #[cfg(unix)]
+        .unwrap();
+        assert_eq!(
+            (mode(runtime), mode(&status), mode(&admin)),
+            (0o710, 0o660, 0o660)
+        );
+        assert_eq!(mode(&state), 0o600);
+    }
+
+    #[tokio::test]
+    async fn unified_ipc_enforces_read_only_vs_admin_and_serves_full_panel_surface() {
+        let dir = test_support::Scratch::new("ipc-surface");
+        let status_sock = dir.path().join("status.sock");
+        let admin_sock = dir.path().join("admin.sock");
+        let election_state = dir.path().join("elections.json");
+
+        let (reload_tx, mut reload_rx) = tokio::sync::mpsc::channel(1);
+        let config_toml = "\
+schema = 6
+[[node]]
+name = \"n1\"
+type = \"socks5\"
+server = \"127.0.0.1\"
+port = 1080
+[[node]]
+name = \"n2\"
+type = \"socks5\"
+server = \"127.0.0.1\"
+port = 1081
+[[group]]
+name = \"pool\"
+[[election]]
+name = \"proxy\"
+group = \"pool\"
+type = \"random\"
+[[routing.rule]]
+name = \"example-rule\"
+match = \"domain(example.com)\"
+action = \"proxy\"
+[routing]
+default = \"proxy\"
+[routing.sniff]
+enabled = true
+timeout = \"100ms\"
+";
+        let (ctx, overrides, shutdown_tx) =
+            test_context(config_toml, election_state.clone(), Some(reload_tx));
+
+        // Seed per-candidate health on BOTH candidates (including non-effective) to verify
+        // full candidate visibility in `nodes.list` and `elections.list`.
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&socket)
-                .expect("socket exists")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "the default admin socket is root-only");
+            let router = ctx.generations.current().router_arc();
+            let dialers: Vec<_> = router.probe_targets_for_election("proxy", None).unwrap().1;
+            router
+                .record(
+                    "proxy",
+                    dialers[0].dialer,
+                    true,
+                    Some(daer_config::TimeSpan::from_millis(12)),
+                )
+                .unwrap();
+            router
+                .record(
+                    "proxy",
+                    dialers[1].dialer,
+                    true,
+                    Some(daer_config::TimeSpan::from_millis(45)),
+                )
+                .unwrap();
         }
 
-        let value = elect("proxy", "n2").await.expect("elects n2");
-        assert_eq!(value["node"], "n2");
-        assert_eq!(
-            generations
-                .current()
-                .router()
-                .node_identity("proxy")
-                .unwrap()
-                .node,
-            "n2"
+        let bound_status = crate::local_rpc::bind_private(&status_sock).unwrap();
+        let bound_admin = crate::local_rpc::bind_private(&admin_sock).unwrap();
+        let status_task = crate::ipc::server::spawn_endpoint(
+            bound_status,
+            "status",
+            SocketScope::Read,
+            Arc::clone(&ctx),
+        )
+        .unwrap();
+        let admin_task = crate::ipc::server::spawn_endpoint(
+            bound_admin,
+            "admin",
+            SocketScope::Admin,
+            Arc::clone(&ctx),
+        )
+        .unwrap();
+
+        // 1. Handshake on both sockets confirms distinct scopes.
+        let read_info: SystemInfoResult =
+            crate::ipc::client::call_on(&status_sock, &Request::new(Method::SystemInfo))
+                .await
+                .unwrap();
+        assert_eq!(read_info.socket_scope, SocketScope::Read);
+        assert!(!read_info.methods.contains(&Method::ElectionSet));
+
+        let admin_info: SystemInfoResult =
+            crate::ipc::client::call_on(&admin_sock, &Request::new(Method::SystemInfo))
+                .await
+                .unwrap();
+        assert_eq!(admin_info.socket_scope, SocketScope::Admin);
+        assert!(admin_info.methods.contains(&Method::ElectionSet));
+        assert!(admin_info.methods.contains(&Method::DaemonReload));
+
+        // 2. Falsifier: read-only socket MUST reject every mutating method with permission_denied.
+        for write_req in [
+            Request::with_params(
+                Method::ElectionSet,
+                &ElectionSetParams {
+                    election: "proxy".to_owned(),
+                    node: "n2".to_owned(),
+                    close_existing: false,
+                },
+            )
+            .unwrap(),
+            Request::with_params(
+                Method::ElectionReset,
+                &ElectionResetParams {
+                    election: "proxy".to_owned(),
+                    close_existing: false,
+                },
+            )
+            .unwrap(),
+            Request::with_params(
+                Method::FlowsClose,
+                &FlowsCloseParams {
+                    all: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            Request::new(Method::DaemonReload),
+        ] {
+            let resp = crate::ipc::client::send_unary(&status_sock, &write_req)
+                .await
+                .unwrap();
+            assert!(!resp.ok, "status.sock must refuse {}", write_req.method);
+            assert_eq!(
+                resp.error.as_ref().unwrap().code,
+                ErrorCode::PermissionDenied
+            );
+        }
+
+        // 3. Full candidate health & live snapshot work on BOTH status.sock and admin.sock.
+        let snap: StatusSnapshot =
+            crate::ipc::client::call_on(&admin_sock, &Request::new(Method::StatusSnapshot))
+                .await
+                .unwrap();
+        assert_eq!(snap.schema, 1);
+        assert_eq!(snap.flows.to_upstream, 0);
+
+        let nodes: NodesListResult =
+            crate::ipc::client::call_on(&status_sock, &Request::new(Method::NodesList))
+                .await
+                .unwrap();
+        assert_eq!(nodes.nodes.len(), 2);
+        assert!(
+            nodes
+                .nodes
+                .iter()
+                .all(|n| n.health.as_ref().is_some_and(|h| h.alive && h.probed)),
+            "both probed candidates must carry live health: {:?}",
+            nodes.nodes
         );
 
-        let view = query("elections").await.expect("queries elections");
-        let election = view["elections"]
-            .as_array()
-            .and_then(|items| items.first())
-            .expect("one election");
-        assert_eq!(election["pinned"], "n2");
+        let elections: ElectionsListResult =
+            crate::ipc::client::call_on(&admin_sock, &Request::new(Method::ElectionsList))
+                .await
+                .unwrap();
+        assert_eq!(elections.elections[0].candidate_list.len(), 2);
 
-        let value = reset("proxy").await.expect("resets");
-        assert_eq!(value["reset"], true);
+        // 4. Rules, assets, and live route explanation.
+        let rules: RulesListResult =
+            crate::ipc::client::call_on(&status_sock, &Request::new(Method::RulesList))
+                .await
+                .unwrap();
+        assert_eq!(rules.rules.len(), 1);
+        assert_eq!(rules.rules[0].name.as_deref(), Some("example-rule"));
+
+        let explain: RouteExplainResult = crate::ipc::client::call_on(
+            &status_sock,
+            &Request::with_params(
+                Method::RouteExplain,
+                &RouteExplainParams {
+                    destination: "example.com:443".to_owned(),
+                    source: None,
+                    domain: None,
+                    protocol: Some(FlowL4::Tcp),
+                    include_trace: true,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(explain.rule_name.as_deref(), Some("example-rule"));
+        assert!(explain.trace.is_some());
+
+        // 5. Pin, verify override, close active flow cleanly without panic inflation, reset.
+        let flow_id = daer_observe::FlowId::new(77);
+        let (local, _remote) = tokio::io::duplex(64);
+        let tracked = daer_control::TrackedUpstream::tracked(
+            Box::new(local),
+            &ctx.flows,
+            daer_control::FlowRegistration {
+                flow_id,
+                l4: daer_control::FlowL4::Tcp,
+                generation: daer_control::GenerationId::new(1),
+                source: "127.0.0.1:41000".parse().unwrap(),
+                destination: "93.184.216.34:443".parse().unwrap(),
+                domain: Some("example.com".to_owned()),
+                domain_source: Some(daer_control::DomainSource::Sniff),
+                process: Some("curl".to_owned()),
+                rule: "example-rule".to_owned(),
+                outbound: "proxy".to_owned(),
+                node: Some("n1".to_owned()),
+            },
+        );
+        ctx.supervisor.spawn_tracked(flow_id, async move {
+            let _keep = tracked;
+            std::future::pending().await
+        });
+        tokio::task::yield_now().await;
+
+        let listed: FlowsListResult = crate::ipc::client::call_on(
+            &admin_sock,
+            &Request::with_params(Method::FlowsList, &FlowsListParams::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.flows[0].node.as_deref(), Some("n1"));
+
+        let pinned: ElectionSetResult = crate::ipc::client::call_on(
+            &admin_sock,
+            &Request::with_params(
+                Method::ElectionSet,
+                &ElectionSetParams {
+                    election: "proxy".to_owned(),
+                    node: "n2".to_owned(),
+                    close_existing: true,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(pinned.pinned);
+        assert_eq!(pinned.closed_flows, 1);
+        tokio::time::timeout(Duration::from_secs(2), ctx.supervisor.drain())
+            .await
+            .unwrap();
+        assert_eq!(ctx.supervisor.metrics().snapshot().panicked, 0);
+        assert!(ctx.flows.is_empty());
+
+        // Empty flows.close filter must be rejected cleanly; valid filter succeeds.
+        let empty_close = crate::ipc::client::send_unary(
+            &admin_sock,
+            &Request::with_params(Method::FlowsClose, &FlowsCloseParams::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!empty_close.ok);
+        assert_eq!(empty_close.error.unwrap().code, ErrorCode::InvalidRequest);
+
+        let closed_none: FlowsCloseResult = crate::ipc::client::call_on(
+            &admin_sock,
+            &Request::with_params(
+                Method::FlowsClose,
+                &FlowsCloseParams {
+                    all: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed_none.closed, 0);
+
+        let reset_res: ElectionResetResult = crate::ipc::client::call_on(
+            &admin_sock,
+            &Request::with_params(
+                Method::ElectionReset,
+                &ElectionResetParams {
+                    election: "proxy".to_owned(),
+                    close_existing: false,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(reset_res.reset);
         assert!(overrides.get("proxy").is_none());
 
-        task.abort();
-        let _ = task.await;
-        assert!(!socket.exists());
-        let _ = std::fs::remove_file(&state);
-        // SAFETY: same single-threaded test scope as the `set_var` calls above.
-        unsafe {
-            std::env::remove_var("DAER_ADMIN_SOCKET");
-            std::env::remove_var("DAER_ELECTION_STATE");
-        }
+        // 6. On-demand config-scoped probe (no arbitrary URLs accepted).
+        let probe_res: ElectionProbeResult = crate::ipc::client::call_on(
+            &admin_sock,
+            &Request::with_params(
+                Method::ElectionProbe,
+                &ElectionProbeParams {
+                    election: "proxy".to_owned(),
+                    node: Some("n1".to_owned()),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probe_res.election, "proxy");
+        assert_eq!(probe_res.probed, 1);
+
+        // 7. Synchronous daemon.reload round-trip via reload channel.
+        let reload_responder = tokio::spawn(async move {
+            let cmd = reload_rx.recv().await.expect("receives reload command");
+            assert_eq!(cmd.scope, ReloadScope::All);
+            let _ = cmd.reply.send(Ok(DaemonReloadResult {
+                scope: cmd.scope,
+                reloaded: true,
+                previous: "gen1".to_owned(),
+                generation: "gen2".to_owned(),
+                routing_changed: true,
+                build_time_ms: 5,
+                rules: 1,
+                groups: 1,
+                elections: 1,
+                nodes: 2,
+                warnings: Vec::new(),
+            }));
+        });
+        let reloaded: DaemonReloadResult = crate::ipc::client::call_on(
+            &admin_sock,
+            &Request::with_params(
+                Method::DaemonReload,
+                &DaemonReloadParams {
+                    scope: ReloadScope::All,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(reloaded.reloaded);
+        assert_eq!(reloaded.generation, "gen2");
+        reload_responder.await.unwrap();
+
+        // 8. Live streaming: subscribe.metrics & subscribe.events push NDJSON frames cleanly.
+        let mut metrics_sub = crate::ipc::client::StreamSubscription::connect(
+            &status_sock,
+            &Request::with_params(
+                Method::SubscribeMetrics,
+                &SubscribeMetricsParams {
+                    interval_ms: Some(250),
+                },
+            )
+            .unwrap()
+            .with_id("m1"),
+        )
+        .await
+        .unwrap();
+        assert!(metrics_sub.ack().ok);
+        assert_eq!(metrics_sub.ack().generation.as_deref(), Some("gen1"));
+        let frame = tokio::time::timeout(Duration::from_secs(2), metrics_sub.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("receives metrics frame");
+        assert_eq!(frame.event, StreamEventKind::Metrics);
+        let sample: MetricsSample = serde_json::from_value(frame.data.unwrap()).unwrap();
+        assert_eq!(sample.generation, "gen1");
+
+        let mut events_sub = crate::ipc::client::StreamSubscription::connect(
+            &admin_sock,
+            &Request::with_params(
+                Method::SubscribeEvents,
+                &SubscribeEventsParams {
+                    min_level: Some("warn".to_owned()),
+                    codes: vec!["flow.".to_owned()],
+                    flow_id: None,
+                },
+            )
+            .unwrap()
+            .with_id("e1"),
+        )
+        .await
+        .unwrap();
+        assert!(events_sub.ack().ok);
+        ctx.events.publish(crate::ipc::events::LiveEvent {
+            ts_ms: 1,
+            level: "info".to_owned(),
+            target: "test".to_owned(),
+            code: Some("flow.accepted".to_owned()),
+            flow_id: Some("f01".to_owned()),
+            message: "filtered out by level".to_owned(),
+            fields: serde_json::Map::new(),
+        });
+        ctx.events.publish(crate::ipc::events::LiveEvent {
+            ts_ms: 2,
+            level: "warn".to_owned(),
+            target: "test".to_owned(),
+            code: Some("flow.dial_failed".to_owned()),
+            flow_id: Some("f02".to_owned()),
+            message: "dial failed".to_owned(),
+            fields: serde_json::Map::new(),
+        });
+        let ev_frame = tokio::time::timeout(Duration::from_secs(2), events_sub.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("receives filtered event");
+        assert_eq!(ev_frame.event, StreamEventKind::Log);
+        assert_eq!(ev_frame.data.unwrap()["code"], "flow.dial_failed");
+
+        // 9. Clean shutdown closes streams and removes both sockets.
+        let _ = shutdown_tx.send(true);
+        let _ = status_task.await;
+        let _ = admin_task.await;
+        assert!(!status_sock.exists());
+        assert!(!admin_sock.exists());
     }
 
     #[test]

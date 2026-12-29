@@ -197,8 +197,9 @@ A single probe is subject to the usual loss on a long-haul link; `--timeout` int
 ### 2.5 `status` — read-only runtime inspector
 
 Answers "what does the running daemon believe right now" without a packet capture or a debug
-log level. It reads `/run/daer/control.sock`; when the daemon is gone it falls back to the last
-`/run/daer/state.json` and prints that the answer is a file, not a live process.
+log level. It reads `/run/daer/status.sock` (falling back to `/run/daer/admin.sock` for
+delegated `DAER_ADMIN_GROUP` operators without root); when the daemon is gone it falls back to
+the last `/run/daer/state.json` and prints that the answer is a file, not a live process.
 
 ```bash
 daer status                 # human summary
@@ -210,20 +211,21 @@ daer status --groups        # live resource pools
 daer status --elections     # live elections and current results
 ```
 
-The snapshot contains the current and previous generation, policy hash, datapath attachment,
-live flow and datagram counters, DNS counters, health state, and the userspace mirror of the
-17 `bpf_stats_map` counters. The focused views (`--nodes`, `--groups`, `--elections`) query
-the admin socket and are read-only; they do not actively probe. `--nodes` reports each
-resource's pool, protocol and cached health when an election currently elects it;
-`--elections` reports the election's input, rule, pinned/effective node and cached health.
-It cannot start, stop or reload the daemon. A missing socket and state file is a named error,
-not a panic (ADR-0041).
+The snapshot is assembled live from in-memory atomics and contains the current generation,
+policy hash, datapath attachment, live TCP and UDP flow/byte counters, DNS counters, health
+state, and the userspace mirror of the 17 `bpf_stats_map` counters. The focused views
+(`--nodes`, `--groups`, `--elections`) query the unified NDJSON v1 IPC plane and are
+read-only; they do not actively probe. `--nodes` reports each resource's pool, protocol,
+owning elections, and cached health across probed candidates; `--elections` reports the
+election's input, rule, pinned/effective node, cached health, and full candidate pool.
+A missing socket and state file is a named error, not a panic (ADR-0041, ADR-0068).
 
 ### 2.6 `elect` — pin an election at runtime
 
 Changes which node an election returns for new flows. Routing rules are unchanged; existing
-flows keep the node they started on. The election definition in the configuration is not
-rewritten, and `--reset` returns it to the configured rule.
+flows keep the node they started on (unless closed explicitly via IPC `close_existing` or
+`flows.close`). The election definition in the configuration is not rewritten, and `--reset`
+returns it to the configured rule.
 
 ```bash
 daer elect proxy hk-01      # pin election `proxy` to candidate `hk-01`
@@ -231,16 +233,16 @@ daer elect proxy --reset    # follow the configured election again
 daer elect proxy hk-01 --json
 ```
 
-The command talks to `/run/daer/admin.sock`. By default that socket is `0600 root:root`, so
-`daer elect` is root-only. Non-root delegation is opt-in: set `DAER_ADMIN_GROUP` in the
-daemon's environment and give the daemon that supplementary group; the socket then becomes
-`0660 root:<group>` and group members can run `daer elect` and the live status views without
-root. The CLI itself needs no root and no file capability. The daemon persists the override
-to `/var/lib/daer/elections.json` before applying it. Unknown elections, nodes that are not
-candidates, and write failures are errors, not silent no-ops.
-`status --nodes/--groups/--elections` use the same socket. `daer route` remains offline and
-evaluates the configured election, not a runtime override; use `daer status --elections` for
-the live result.
+The command talks to `/run/daer/admin.sock` using the unified NDJSON v1 IPC contract
+([Local IPC Reference](ipc.md)). By default both `/run/daer/status.sock` and
+`/run/daer/admin.sock` are `0600 root:root`. Non-root delegation is opt-in: set
+`DAER_STATUS_GROUP` for read-only monitoring access on `status.sock`, or `DAER_ADMIN_GROUP`
+for full monitoring and control access on `admin.sock`, and grant the daemon the corresponding
+`SupplementaryGroups=`. The CLI itself needs no root and no file capability. The daemon
+persists the override to `/var/lib/daer/elections.json` before applying it. Unknown elections,
+nodes that are not candidates, and write failures are errors, not silent no-ops. `daer route`
+remains offline and evaluates the configured election, not a runtime override; use
+`daer status --elections` or IPC `route.explain` for live state.
 
 ### 2.7 `schema` — JSON Schema for editors
 

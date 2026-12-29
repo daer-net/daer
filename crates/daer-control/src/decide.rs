@@ -64,6 +64,9 @@ use serde::Serialize;
 use crate::candidates::{CandidatePool, CandidatePools, GroupResource, ResourceMap};
 use crate::domain::{DomainOutcome, DomainPlan, DomainResolver, DomainSource};
 use crate::election::ElectionOverrides;
+use crate::flows::{
+    ActiveFlowRegistry, FlowL4, FlowRegistration, TrackedDatagramConnector, TrackedUpstream,
+};
 use crate::generation::GenerationId;
 
 #[derive(Debug)]
@@ -115,7 +118,9 @@ pub struct NodeIdentity {
     pub detour: Option<String>,
     /// The election that currently elects this node, when one does.
     pub elected_by: Option<String>,
-    /// Cached health of this node from that election.
+    /// Every election in which this node is a candidate.
+    pub elections: Vec<String>,
+    /// Cached health of this node from an election that measured it.
     pub health: Option<ElectionHealth>,
 }
 
@@ -125,6 +130,19 @@ pub struct GroupIdentity {
     pub name: String,
     pub candidates: Vec<String>,
     pub elections: Vec<String>,
+}
+
+/// One candidate within an election, with its per-election measured health.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ElectionCandidateIdentity {
+    pub node: String,
+    pub protocol: Protocol,
+    pub udp: bool,
+    pub subscription_name: String,
+    pub is_default: bool,
+    pub is_pinned: bool,
+    pub is_effective: bool,
+    pub health: Option<ElectionHealth>,
 }
 
 /// One election and its current result.
@@ -147,13 +165,37 @@ pub struct ElectionIdentity {
     pub effective: Option<String>,
     /// Cached health of the effective node, when it has been measured.
     pub health: Option<ElectionHealth>,
+    /// Full ordered candidate list with per-election measured health.
+    pub candidate_list: Vec<ElectionCandidateIdentity>,
 }
 
-/// The cached liveness of one elected node.
+/// The cached liveness of one candidate node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ElectionHealth {
     pub alive: bool,
     pub latency_us: Option<u64>,
+    pub in_cooldown: bool,
+    pub probed: bool,
+}
+
+/// One compiled routing rule with kernel-offload status and userspace hit counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSummary {
+    pub index: usize,
+    pub name: Option<String>,
+    pub text: String,
+    pub action: String,
+    pub kernel_offloaded: bool,
+    pub userspace_hits: u64,
+}
+
+/// Snapshot of the compiled routing rule table and userspace match counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RulesReport {
+    pub kernel_deferral_reason: Option<String>,
+    pub rules: Vec<RuleSummary>,
+    pub fallback_action: String,
+    pub fallback_hits: u64,
 }
 
 impl NodeIdentity {
@@ -337,6 +379,8 @@ pub struct RouterOptions {
     pub rule_providers: Option<Arc<daer_routing::RuleProviderPool>>,
     /// Runtime election overrides, shared by every generation.
     pub overrides: Arc<ElectionOverrides>,
+    /// Shared active-flow registry for live monitoring and control (ADR-0068).
+    pub flow_registry: Option<Arc<ActiveFlowRegistry>>,
 }
 
 impl RouterOptions {
@@ -378,6 +422,13 @@ impl RouterOptions {
     #[must_use]
     pub fn with_overrides(mut self, overrides: Arc<ElectionOverrides>) -> Self {
         self.overrides = overrides;
+        self
+    }
+
+    /// Supplies the shared live-flow registry.
+    #[must_use]
+    pub fn with_flow_registry(mut self, registry: Option<Arc<ActiveFlowRegistry>>) -> Self {
+        self.flow_registry = registry;
         self
     }
 
@@ -478,6 +529,12 @@ pub struct Router {
     so_mark: Option<u32>,
     /// Built-in DNS resolver for transparent `:53` interception (ADR-0054).
     dns_resolver: Option<Arc<daer_dns::Resolver>>,
+    /// Shared live-flow registry for IPC inspection and control (ADR-0068).
+    flow_registry: Option<Arc<ActiveFlowRegistry>>,
+    /// Per-rule userspace match counters (indexed like `program.rules`).
+    rule_hits: Arc<[AtomicU64]>,
+    /// Userspace fallback match counter.
+    fallback_hits: AtomicU64,
     /// Non-fatal compile warnings, so a reload report and a snapshot can carry them.
     warnings: Vec<String>,
 }
@@ -670,6 +727,10 @@ impl Router {
             }
         }
         let domain = DomainResolver::new(domain_plan, fake_ip, dns_snooper);
+        let rule_hits: Arc<[AtomicU64]> = (0..program.rules.len())
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into();
         Ok(Self {
             generation,
             selection_revision: AtomicU64::new(0),
@@ -691,6 +752,9 @@ impl Router {
             dial_observer: options.dial_observer.clone(),
             so_mark,
             dns_resolver: options.dns_resolver.clone(),
+            flow_registry: options.flow_registry.clone(),
+            rule_hits,
+            fallback_hits: AtomicU64::new(0),
             warnings,
         })
     }
@@ -753,19 +817,27 @@ impl Router {
     /// Returns [`RelayError::Relay`] when the veredict is `block`, when the group
     /// has no selectable node, or when the dial fails. The flow is closed by the
     /// caller in every one of those cases.
-    pub async fn resolve(&self, flow: &Accepted) -> Result<Upstream, RelayError> {
+    pub async fn resolve(&self, flow: &Accepted) -> Result<TrackedUpstream, RelayError> {
         let started = std::time::Instant::now();
+        let kernel = self.observe(flow.source, flow.destination, IPPROTO_TCP);
         if flow.destination.port() == crate::dns_intercept::DNS_PORT
             && let Some(resolver) = &self.dns_resolver
         {
-            let verdict = self.verdict_for_flow(flow.source, flow.destination, None);
+            let verdict = self.verdict_with_kernel(
+                flow.source,
+                flow.destination,
+                None,
+                L4ProtoMask::TCP,
+                kernel,
+            );
             if verdict.outbound.kind == OutboundKind::Block {
+                self.record_rule_hit(&verdict);
                 return Err(RelayError::Rejected(daer_relay::Reject::Blocked {
                     destination: flow.destination,
                 }));
             }
             if let Some(upstream) = crate::dns_intercept::try_intercept_tcp(flow, resolver).await? {
-                return Ok(upstream);
+                return Ok(TrackedUpstream::untracked(upstream));
             }
         }
 
@@ -776,10 +848,44 @@ impl Router {
             .resolve_tcp(&flow.stream, flow.source, flow.destination)
             .await;
         self.log_domain(&flow.flow_id, flow.destination, &outcome);
-        let verdict = self.verdict_for_flow(flow.source, flow.destination, outcome.domain());
+        let verdict = self.verdict_with_kernel(
+            flow.source,
+            flow.destination,
+            outcome.domain(),
+            L4ProtoMask::TCP,
+            kernel,
+        );
+        self.record_rule_hit(&verdict);
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.dial_with_outcome(flow, verdict, Some(&outcome), elapsed_us)
+        let process =
+            (!kernel.process_name.is_unspecified()).then(|| kernel.process_name.to_string());
+        self.dial_with_outcome(flow, verdict, Some(&outcome), process, elapsed_us)
             .await
+    }
+
+    fn record_rule_hit(&self, verdict: &Verdict) {
+        match verdict.rule {
+            Some(index) => {
+                if let Some(counter) = self.rule_hits.get(index) {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.fallback_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn rule_label(&self, verdict: &Verdict) -> String {
+        match verdict.rule {
+            Some(index) => self
+                .program
+                .rules
+                .get(index)
+                .and_then(|rule| rule.name.clone())
+                .unwrap_or_else(|| format!("rule {index}")),
+            None => "fallback".to_owned(),
+        }
     }
 
     fn log_domain(
@@ -822,8 +928,12 @@ impl Router {
     }
 
     /// Dials the outbound leg for a decided flow.
-    pub async fn dial(&self, flow: &Accepted, verdict: Verdict) -> Result<Upstream, RelayError> {
-        self.dial_with_outcome(flow, verdict, None, 0).await
+    pub async fn dial(
+        &self,
+        flow: &Accepted,
+        verdict: Verdict,
+    ) -> Result<TrackedUpstream, RelayError> {
+        self.dial_with_outcome(flow, verdict, None, None, 0).await
     }
 
     fn proxy_authority(&self, destination: SocketAddr, outcome: Option<&DomainOutcome>) -> String {
@@ -916,8 +1026,9 @@ impl Router {
         flow: &Accepted,
         verdict: Verdict,
         outcome: Option<&DomainOutcome>,
+        process: Option<String>,
         elapsed_us: u64,
-    ) -> Result<Upstream, RelayError> {
+    ) -> Result<TrackedUpstream, RelayError> {
         let domain_override = outcome.and_then(DomainOutcome::domain);
         let domain_source = outcome.and_then(DomainOutcome::source);
         let outbound = &verdict.outbound;
@@ -943,6 +1054,29 @@ impl Router {
                 destination: flow.destination,
             }));
         }
+
+        let wrap_stream = |stream: Upstream, node_name: Option<String>| -> TrackedUpstream {
+            match &self.flow_registry {
+                Some(registry) => TrackedUpstream::tracked(
+                    stream,
+                    registry,
+                    FlowRegistration {
+                        flow_id: flow.flow_id,
+                        l4: FlowL4::Tcp,
+                        generation: self.generation,
+                        source: flow.source,
+                        destination: flow.destination,
+                        domain: domain_override.map(str::to_owned),
+                        domain_source,
+                        process: process.clone(),
+                        rule: self.rule_label(&verdict),
+                        outbound: outbound.name.to_string(),
+                        node: node_name,
+                    },
+                ),
+                None => TrackedUpstream::untracked(stream),
+            }
+        };
 
         if outbound.kind == OutboundKind::Direct {
             let direct_dest = self
@@ -978,15 +1112,15 @@ impl Router {
                     destination: direct_dest,
                     failure,
                 })?;
-            return Ok(established.stream);
+            return Ok(wrap_stream(established.stream, None));
         }
 
         let authority = self.proxy_authority(flow.destination, outcome);
 
-        let established = self
+        let (established, node_name) = self
             .connect_through_election(flow.flow_id, flow.destination, &outbound.name, &authority)
             .await?;
-        Ok(established.stream)
+        Ok(wrap_stream(established.stream, Some(node_name)))
     }
 
     /// Opens a TCP leg through `election`, holding the election lock only for the
@@ -997,7 +1131,7 @@ impl Router {
         destination: SocketAddr,
         election: &str,
         authority: &str,
-    ) -> Result<daer_outbound::Established, RelayError> {
+    ) -> Result<(daer_outbound::Established, String), RelayError> {
         let selected = self
             .select_node(flow_id, destination, election)
             .map_err(|failure| RelayError::Dial {
@@ -1016,7 +1150,7 @@ impl Router {
                 if !selected.pinned {
                     self.record_dial_success(election, selected.id);
                 }
-                Ok(established)
+                Ok((established, selected.name))
             }
             Err(error) => {
                 // Only a transport-level failure says anything about the node's health.
@@ -1198,11 +1332,19 @@ impl Router {
         facts: FlowFacts,
         payload: &[u8],
     ) -> Result<DatagramAction, DatagramFailure> {
+        let kernel = self.observe(facts.source, facts.destination, IPPROTO_UDP);
         if facts.destination.port() == crate::dns_intercept::DNS_PORT
             && let Some(resolver) = &self.dns_resolver
         {
-            let verdict = self.verdict_for_datagram(facts, None);
+            let verdict = self.verdict_with_kernel(
+                facts.source,
+                facts.destination,
+                None,
+                L4ProtoMask::UDP,
+                kernel,
+            );
             if verdict.outbound.kind == OutboundKind::Block {
+                self.record_rule_hit(&verdict);
                 return Ok(self.drop_datagram(facts, DatagramDenial::Rule));
             }
             if let Some(action) =
@@ -1216,8 +1358,17 @@ impl Router {
             .domain
             .resolve_datagram(facts.source, facts.destination, payload);
         self.log_domain(&facts.flow_id, facts.destination, &outcome);
-        let verdict = self.verdict_for_datagram(facts, outcome.domain());
-        self.open_datagram_with_outcome(facts, &verdict, Some(&outcome))
+        let verdict = self.verdict_with_kernel(
+            facts.source,
+            facts.destination,
+            outcome.domain(),
+            L4ProtoMask::UDP,
+            kernel,
+        );
+        self.record_rule_hit(&verdict);
+        let process =
+            (!kernel.process_name.is_unspecified()).then(|| kernel.process_name.to_string());
+        self.open_datagram_with_outcome(facts, &verdict, Some(&outcome), process)
             .await
     }
 
@@ -1226,6 +1377,7 @@ impl Router {
         facts: FlowFacts,
         verdict: &Verdict,
         outcome: Option<&DomainOutcome>,
+        process: Option<String>,
     ) -> Result<DatagramAction, DatagramFailure> {
         let domain = outcome.and_then(DomainOutcome::domain);
         let domain_source = outcome.and_then(DomainOutcome::source);
@@ -1246,6 +1398,31 @@ impl Router {
             return Ok(self.drop_datagram(facts, DatagramDenial::Rule));
         }
 
+        let wrap_connector = |connector: Arc<dyn netune::DatagramConnector>,
+                              node_name: Option<String>|
+         -> Arc<dyn netune::DatagramConnector> {
+            match &self.flow_registry {
+                Some(registry) => Arc::new(TrackedDatagramConnector::new(
+                    connector,
+                    Arc::clone(registry),
+                    FlowRegistration {
+                        flow_id: facts.flow_id,
+                        l4: FlowL4::Udp,
+                        generation: self.generation,
+                        source: facts.source,
+                        destination: facts.destination,
+                        domain: domain.map(str::to_owned),
+                        domain_source,
+                        process: process.clone(),
+                        rule: self.rule_label(verdict),
+                        outbound: outbound.name.to_string(),
+                        node: node_name,
+                    },
+                )),
+                None => connector,
+            }
+        };
+
         if outbound.kind == OutboundKind::Direct {
             let direct_dest = self
                 .resolve_direct_destination(facts.flow_id, facts.destination, domain, domain_source)
@@ -1255,7 +1432,7 @@ impl Router {
             // was built, so a per-flow copy would only add a rebuild.
             return Ok(DatagramAction::Session(DatagramLeg {
                 target: direct_dest.to_string(),
-                connector: Arc::new(self.datagram_direct.clone()),
+                connector: wrap_connector(Arc::new(self.datagram_direct.clone()), None),
             }));
         }
 
@@ -1265,7 +1442,10 @@ impl Router {
         match selected.node.datagram_for(facts.destination) {
             DatagramAdmission::Forward(connector) => {
                 let target = self.proxy_authority(facts.destination, outcome);
-                Ok(DatagramAction::Session(DatagramLeg { target, connector }))
+                Ok(DatagramAction::Session(DatagramLeg {
+                    target,
+                    connector: wrap_connector(connector, Some(selected.name)),
+                }))
             }
             DatagramAdmission::Denied => Ok(self.drop_datagram(facts, DatagramDenial::Protocol)),
             DatagramAdmission::Unsupported => Err(DatagramFailure::Persistent(dial_error(
@@ -1298,12 +1478,7 @@ impl Router {
         let dialer = route.runtime.dialer(id)?;
         let node = route.node(id)?;
         let property = dialer.property();
-        let health = route.runtime.is_alive(id).map(|alive| ElectionHealth {
-            alive,
-            latency_us: dialer
-                .last_latency()
-                .and_then(|latency| u64::try_from(latency.as_nanos() / 1_000).ok()),
-        });
+        let health = candidate_health(&route.runtime, dialer);
         Some((
             NodeIdentity {
                 group: route
@@ -1319,6 +1494,7 @@ impl Router {
                 subscription_name: property.subscription_name.clone(),
                 detour: node.detour().map(|inner| inner.label().to_owned()),
                 elected_by: Some(election.to_owned()),
+                elections: vec![election.to_owned()],
                 health,
             },
             node,
@@ -1327,36 +1503,63 @@ impl Router {
 
     /// Every node resource, grouped by resource pool, for a listing.
     ///
-    /// The catalog is built once; this method overlays the current election result so a
-    /// `status --nodes` row says which election elects it and how its last probe went.
+    /// The catalog is built once; this method overlays every election that references each
+    /// node, which election currently elects it, and the best measured health across its
+    /// elections so non-effective candidates still surface live probe results (ADR-0068).
     #[must_use]
     pub fn nodes(&self) -> Vec<NodeIdentity> {
         let mut rows = self.node_catalog.clone();
         let elections = self.elections.read().unwrap_or_else(|e| e.into_inner());
         let mut names: Vec<&String> = elections.keys().collect();
         names.sort();
+
+        let mut node_elections: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut fallback_health: HashMap<&str, ElectionHealth> = HashMap::new();
+        let mut elected: HashMap<&str, (String, Option<ElectionHealth>)> = HashMap::new();
+
         for name in names {
             let Some(route) = elections.get(name) else {
                 continue;
             };
-            let Some(id) = route.effective(&self.overrides, name) else {
-                continue;
-            };
-            let Some(dialer) = route.runtime.dialer(id) else {
-                continue;
-            };
-            let node = &dialer.property().name;
-            let health = route.runtime.is_alive(id).map(|alive| ElectionHealth {
-                alive,
-                latency_us: dialer
-                    .last_latency()
-                    .and_then(|latency| u64::try_from(latency.as_nanos() / 1_000).ok()),
-            });
-            for row in &mut rows {
-                if &row.node == node && row.elected_by.is_none() {
-                    row.elected_by = Some((*name).clone());
-                    row.health = health.clone();
+            for dialer in route.runtime.dialers() {
+                let node_name = dialer.property().name.as_str();
+                node_elections
+                    .entry(node_name)
+                    .or_default()
+                    .push((*name).clone());
+                if let Some(health) = candidate_health(&route.runtime, dialer) {
+                    fallback_health
+                        .entry(node_name)
+                        .and_modify(|existing| {
+                            if prefer_health(&health, existing) {
+                                *existing = health.clone();
+                            }
+                        })
+                        .or_insert(health);
                 }
+            }
+            if let Some(id) = route.effective(&self.overrides, name)
+                && let Some(dialer) = route.runtime.dialer(id)
+            {
+                let node_name = dialer.property().name.as_str();
+                let health = candidate_health(&route.runtime, dialer);
+                elected
+                    .entry(node_name)
+                    .or_insert_with(|| ((*name).clone(), health));
+            }
+        }
+
+        for row in &mut rows {
+            if let Some(list) = node_elections.get(row.node.as_str()) {
+                row.elections = list.clone();
+            }
+            if let Some((by, health)) = elected.get(row.node.as_str()) {
+                row.elected_by = Some(by.clone());
+                row.health = health
+                    .clone()
+                    .or_else(|| fallback_health.get(row.node.as_str()).cloned());
+            } else if let Some(health) = fallback_health.get(row.node.as_str()) {
+                row.health = Some(health.clone());
             }
         }
         rows
@@ -1393,7 +1596,7 @@ impl Router {
         out
     }
 
-    /// Every election, its input and its current result.
+    /// Every election, its input, its current result, and every candidate's live health.
     #[must_use]
     pub fn elections(&self) -> Vec<ElectionIdentity> {
         let elections = self.elections.read().unwrap_or_else(|e| e.into_inner());
@@ -1403,16 +1606,27 @@ impl Router {
             let effective_id = route.effective(&self.overrides, name);
             let dialer = effective_id.and_then(|id| route.runtime.dialer(id));
             let effective = dialer.map(|dialer| dialer.property().name.clone());
-            let health = effective_id.and_then(|id| {
-                route.runtime.is_alive(id).map(|alive| ElectionHealth {
-                    alive,
-                    latency_us: route
-                        .runtime
-                        .dialer(id)
-                        .and_then(|dialer| dialer.last_latency())
-                        .and_then(|latency| u64::try_from(latency.as_nanos() / 1_000).ok()),
+            let health = dialer.and_then(|dialer| candidate_health(&route.runtime, dialer));
+            let candidate_list = route
+                .runtime
+                .dialers()
+                .map(|candidate| {
+                    let prop = candidate.property();
+                    let udp = route
+                        .node(candidate.id())
+                        .is_some_and(|node| node.datagram().is_some());
+                    ElectionCandidateIdentity {
+                        node: prop.name.clone(),
+                        protocol: prop.protocol.clone(),
+                        udp,
+                        subscription_name: prop.subscription_name.clone(),
+                        is_default: route.default_node.as_deref() == Some(prop.name.as_str()),
+                        is_pinned: pinned.as_deref() == Some(prop.name.as_str()),
+                        is_effective: effective.as_deref() == Some(prop.name.as_str()),
+                        health: candidate_health(&route.runtime, candidate),
+                    }
                 })
-            });
+                .collect();
             out.push(ElectionIdentity {
                 name: name.clone(),
                 input: route.input.clone(),
@@ -1427,10 +1641,69 @@ impl Router {
                 pinned,
                 effective,
                 health,
+                candidate_list,
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// Compiled routing rules with kernel-offload status and userspace match counts.
+    #[must_use]
+    pub fn rules_report(&self) -> RulesReport {
+        let policy = self.kernel_policy();
+        let all_deferred = policy.reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                daer_routing::DeferReason::TooManySets { .. }
+                    | daer_routing::DeferReason::TooManyOutbounds { .. }
+            )
+        });
+        let first_defer_rule = if policy.equivalent {
+            None
+        } else if all_deferred {
+            Some(0)
+        } else {
+            policy
+                .reasons
+                .iter()
+                .map(|reason| match reason {
+                    daer_routing::DeferReason::Domain { rule }
+                    | daer_routing::DeferReason::ProcessName { rule }
+                    | daer_routing::DeferReason::Unsupported { rule, .. } => *rule,
+                    daer_routing::DeferReason::TooManySets { .. }
+                    | daer_routing::DeferReason::TooManyOutbounds { .. } => 0,
+                })
+                .min()
+        };
+        let kernel_deferral_reason = if policy.equivalent {
+            None
+        } else {
+            policy.reasons.first().map(ToString::to_string)
+        };
+        let rules = self
+            .program
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| RuleSummary {
+                index,
+                name: rule.name.clone(),
+                text: rule.to_string(),
+                action: rule.action.to_string(),
+                kernel_offloaded: first_defer_rule.is_none_or(|gate| index < gate),
+                userspace_hits: self
+                    .rule_hits
+                    .get(index)
+                    .map_or(0, |counter| counter.load(Ordering::Relaxed)),
+            })
+            .collect();
+        RulesReport {
+            kernel_deferral_reason,
+            rules,
+            fallback_action: self.fallback.name.to_string(),
+            fallback_hits: self.fallback_hits.load(Ordering::Relaxed),
+        }
     }
 
     /// Explains the decision for a flow, without dialing.
@@ -1730,6 +2003,61 @@ impl Router {
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
+    }
+
+    /// Probe targets for one named election (or a single candidate inside it), for
+    /// config-scoped on-demand probing over `admin.sock` (ADR-0068).
+    ///
+    /// Unlike scheduled probing, manual elections are included using the built-in default
+    /// `ProbeSettings` so an operator or panel can benchmark candidates without supplying
+    /// arbitrary URLs (preserving ADR-0047's SSRF boundary).
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `election` is unknown or `node` is not a candidate of `election`.
+    pub fn probe_targets_for_election(
+        &self,
+        election: &str,
+        node_filter: Option<&str>,
+    ) -> Result<(ProbeSettings, Vec<ProbeRow>), String> {
+        let elections = self.elections.read().unwrap_or_else(|e| e.into_inner());
+        let Some(route) = elections.get(election) else {
+            return Err(format!("election {election:?} is not declared"));
+        };
+        let settings = if route.kind == ElectionKind::Manual {
+            ProbeSettings::default()
+        } else {
+            route.probe.clone()
+        };
+        let mut rows = Vec::new();
+        for dialer in route.runtime.dialers() {
+            let property = dialer.property();
+            if let Some(want) = node_filter
+                && property.name != want
+            {
+                continue;
+            }
+            let Some(node) = route.node(dialer.id()) else {
+                continue;
+            };
+            rows.push(ProbeRow {
+                dialer: dialer.id(),
+                name: property.name.clone(),
+                protocol: property.protocol.clone(),
+                address: literal_address(&property.address),
+                udp: property.udp,
+                node: Arc::clone(node),
+                probe: settings.clone(),
+            });
+        }
+        if let Some(want) = node_filter
+            && rows.is_empty()
+        {
+            return Err(format!(
+                "node {want:?} is not a candidate of election {election:?}"
+            ));
+        }
+        Ok((settings, rows))
     }
 
     /// Whether `election` would return a node right now.
@@ -2142,6 +2470,7 @@ fn node_catalog(
             subscription_name: property.subscription_name,
             detour: node.detour.clone(),
             elected_by: None,
+            elections: Vec::new(),
             health: None,
         }
     };
@@ -2259,16 +2588,49 @@ fn build_resources_and_elections(
 }
 
 impl daer_relay::Decide for Router {
-    type Upstream = Upstream;
+    type Upstream = TrackedUpstream;
     type Future<'a>
         = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Upstream, RelayError>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<TrackedUpstream, RelayError>> + Send + 'a>,
     >
     where
         Self: 'a;
 
     fn decide<'a>(&'a self, flow: &'a Accepted) -> Self::Future<'a> {
         Box::pin(self.resolve(flow))
+    }
+}
+
+fn candidate_health(runtime: &ElectionRuntime, dialer: &Dialer) -> Option<ElectionHealth> {
+    let probed = dialer.has_been_probed();
+    let in_cooldown = runtime.is_in_cooldown(dialer.id());
+    let latency_us = dialer
+        .last_latency()
+        .and_then(|latency| u64::try_from(latency.as_nanos() / 1_000).ok());
+    let alive = if probed {
+        dialer.is_alive()
+    } else {
+        runtime.is_alive(dialer.id())?
+    };
+    Some(ElectionHealth {
+        alive,
+        latency_us,
+        in_cooldown,
+        probed,
+    })
+}
+
+fn prefer_health(candidate: &ElectionHealth, current: &ElectionHealth) -> bool {
+    if candidate.probed != current.probed {
+        return candidate.probed;
+    }
+    if candidate.alive != current.alive {
+        return candidate.alive;
+    }
+    match (candidate.latency_us, current.latency_us) {
+        (Some(new_us), Some(old_us)) => new_us < old_us,
+        (Some(_), None) => true,
+        _ => false,
     }
 }
 

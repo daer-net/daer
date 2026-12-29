@@ -22,10 +22,12 @@ User=root
 # contain flow metadata or node credentials. Keep unit-created files private even
 # though the application also sets explicit modes on the artifacts it writes.
 UMask=0077
-# Runtime election control is root-only by default. To delegate it to an operator group,
-# add a drop-in with `SupplementaryGroups=daer-admin` and
-# `Environment=DAER_ADMIN_GROUP=daer-admin`; the daemon then makes
-# /run/daer/admin.sock 0660 root:daer-admin. It never opens the socket to the world.
+# Local IPC sockets (/run/daer/status.sock read-only, /run/daer/admin.sock read+write)
+# are 0600 root:root by default (ADR-0068). To delegate non-root access, add a drop-in
+# with `SupplementaryGroups=` and `Environment=DAER_ADMIN_GROUP=<group>` (full monitoring
+# + control on admin.sock) and/or `Environment=DAER_STATUS_GROUP=<group>` (read-only on
+# status.sock); the daemon then sets the delegated socket(s) to 0660. It never opens a
+# socket to the world or binds an HTTP/WebSocket control listener.
 
 # Resource limits
 LimitNPROC=4096

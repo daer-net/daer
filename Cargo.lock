@@ -564,9 +564,11 @@ dependencies = [
  "daer-control",
  "daer-dns",
  "daer-ebpf",
+ "daer-ipc",
  "daer-observe",
  "daer-outbound",
  "daer-primitives",
+ "daer-relay",
  "daer-routing",
  "libc",
  "netune",
@@ -647,6 +649,16 @@ dependencies = [
  "daer-primitives",
  "ipnet",
  "libc",
+]
+
+[[package]]
+name = "daer-ipc"
+version = "0.1.13"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -778,6 +790,7 @@ dependencies = [
  "daer-control",
  "daer-dns",
  "daer-ebpf",
+ "daer-ipc",
  "daer-observe",
  "daer-outbound",
  "daer-primitives",

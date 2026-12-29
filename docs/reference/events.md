@@ -153,6 +153,12 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `daemon.local_rpc_timeout` | `warn` | local request timed out | `endpoint` | `daemon.local_rpc_timeout` | `daemon.local_rpc_timeout` | Check for local clients that do not send a complete request or consume a response. |
 | `daemon.local_rpc_failed` | `warn` | local socket service failed | `endpoint`, `error` | `daemon.local_rpc_failed` | `daemon.local_rpc_failed` | Check local socket permissions, descriptor use and request task failures. |
 | `flow.hysteria_reply_queue_full` | `warn` | Hysteria 2 UDP reply queue full | `session_id`, `limit` | `flow.hysteria_reply_queue_full` | `flow.hysteria_reply_queue_full` | Check whether the local client is draining UDP replies and inspect the relay load. |
+| `flow.closed_by_control` | `debug` | flow closed by administrative control | `flow_id` | — | — | — |
+| `ipc.flows_closed` | `info` | active flows closed via admin socket | `closed`, `peer_uid`, `peer_pid`, `selector` | — | — | — |
+| `ipc.election_probed` | `info` | election probed via admin socket | `election`, `probed`, `alive`, `peer_uid`, `peer_pid` | — | — | — |
+| `ipc.reload_requested` | `info` | daemon reload requested via admin socket | `scope`, `peer_uid`, `peer_pid` | — | — | — |
+| `ipc.write_rejected` | `warn` | mutating IPC method rejected on read-only socket | `endpoint`, `method`, `peer_uid`, `peer_pid` | `ipc.write_rejected` | `ipc.write_rejected` | Send mutating commands to /run/daer/admin.sock; /run/daer/status.sock is read-only. |
+| `ipc.stream_dropped` | `warn` | IPC streaming subscriber disconnected | `endpoint`, `topic`, `reason` | `ipc.stream_dropped` | `ipc.stream_dropped` | Ensure IPC streaming consumers read NDJSON frames promptly without stalling. |
 
 ## How to read this table
 

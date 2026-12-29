@@ -574,9 +574,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now daer
 ```
 
-**Runtime election control is root-only by default.** The daemon binds
-`/run/daer/admin.sock` as `0600 root:root`; only root can run `daer elect` or the live
-`daer status --nodes/--groups/--elections` views. Non-root delegation is opt-in:
+**Local IPC sockets are root-only by default.** The daemon binds both
+`/run/daer/status.sock` (read-only monitoring) and `/run/daer/admin.sock` (read-write
+monitoring and control) as `0600 root:root` ([ADR-0068](../adr/0068-unified-local-ipc-plane.md),
+[Local IPC Reference](../reference/ipc.md)). Non-root delegation is opt-in:
 
 ```sh
 sudo groupadd --system daer-admin
@@ -588,17 +589,21 @@ sudo systemctl edit daer
 [Service]
 SupplementaryGroups=daer-admin
 Environment=DAER_ADMIN_GROUP=daer-admin
+# Optional read-only delegation for telemetry scrapers on /run/daer/status.sock:
+# SupplementaryGroups=daer-admin daer-status
+# Environment=DAER_STATUS_GROUP=daer-status
 ```
 
-The group and the environment variable are both required: systemd must make the daemon a
-member of the group so it can chown the socket without `CAP_CHOWN`, and the daemon only
-switches the socket to `0660 root:daer-admin` when `DAER_ADMIN_GROUP` names that group.
-The daemon grants that group search access to `/run/daer` (mode `0710`).
-Members can reach the named admin socket but cannot list the directory.
-Snapshots and event logs stay at `0600`. The broad `/run/daer/control.sock` remains `0600 root:root`
-and read-only (ADR-0041, ADR-0047). The daemon persists overrides to
-`/var/lib/daer/elections.json`; `StateDirectory=daer` already makes that path writable under
-`ProtectSystem=strict`.
+Both `SupplementaryGroups=` and the matching `DAER_*_GROUP` variable are required: systemd
+must make the daemon a member of the group so it can chown the socket without `CAP_CHOWN`,
+and the daemon only switches a socket to `0660 root:<group>` when its env var names that
+group. With one delegated group, `/run/daer` becomes `0710 root:<group>` (search-only); with
+two distinct groups, `/run/daer` becomes `0711` (search-only, never listable).
+Snapshots (`state.json`) and event logs (`events.jsonl`) always stay `0600 root:root`.
+An unprivileged companion UI/BFF service running in `daer-admin` connects only to
+`/run/daer/admin.sock` for full monitoring, live streaming, and control. The daemon persists
+election overrides to `/var/lib/daer/elections.json`; `StateDirectory=daer` already makes
+that path writable under `ProtectSystem=strict`.
 
 `ExecReload` is what makes SIGHUP usable: `systemctl reload daer` then swaps the policy
 without dropping a connection. A runtime `daer elect` does not reload the configuration; it
