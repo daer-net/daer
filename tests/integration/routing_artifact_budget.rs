@@ -99,7 +99,7 @@ fn the_artifact_fits_its_size_budget() {
         "{}: {} bytes, {} ip intervals, {} domain patterns",
         path.display(),
         bytes.len(),
-        set.v4_intervals.len() + set.v6_intervals.len(),
+        set.v4_intervals().len() + set.v6_intervals().len(),
         set.domain_patterns(),
     );
     // The download budget applies to a complete rule set.

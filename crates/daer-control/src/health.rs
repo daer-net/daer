@@ -2,39 +2,11 @@
 
 //! The health-check scheduler: what turns measured latency into a selection.
 //!
-//! Before this module existed, `HttpChecker`, `TcpChecker` and `UdpDnsChecker` were all
-//! implemented and none was ever called — the `udp-dns` configuration row was a field with
-//! no reader. A group's `policy` (`min-moving-avg`, `min-latency`, …) selects from
-//! *measured* state, so without a scheduler every group was permanently empty and
-//! `select()` returned `None`: the daemon could route but never choose.
-//!
-//! # What is probed, and with which instrument
-//!
-//! A probe's job is to answer "can this node carry my traffic, and how fast". The
-//! instrument follows from what the node claims:
-//!
-//! * a node that reports **UDP** support is probed with [`UdpDnsChecker`], because a
-//!   TCP-only probe would report a node healthy while every datagram it carries is
-//!   dropped;
-//! * otherwise the **TCP** probe is used, which every TCP-capable node answers.
-//!
-//! The HTTP probe is deliberately not the default: it measures a request/response, which
-//! mixes in the node's own HTTP path and the check URL's origin. A bare handshake (or a
-//! single DNS answer) is the smallest thing that still proves reachability, and it is what
-//! the node's latency means for the routing decision.
-//!
-//! # Why the results go to the generation, not to a copy
-//!
-//! [`Scheduler::record`] writes into the [`Router`] that flows are currently selecting
-//! from. Recording into a detached copy would measure one thing and select from another —
-//! the classic "healthy in the dashboard, dead in the datapath" failure.
-//!
-//! # Interval and tolerance
-//!
-//! `check-interval` is the tick; `check-tolerance` shifts the switching threshold between
-//! the best node and the current one, so a node does not flip on a 1 ms difference. Both
-//! come from the configuration, and a zero interval disables probing entirely (which is
-//! the right shape for a test or a single-node configuration).
+//! URL mode uses the production dialer and admits a candidate on a successful HTTP
+//! response through the tunnel. Server mode uses a DNS exchange for UDP-capable
+//! nodes and a TCP connect for stream-only nodes. It presumes initial availability.
+//! Results go directly to the generation that supplied the dialers. Each election
+//! owns its probe interval, timeout and latency tolerance.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -140,21 +112,6 @@ pub struct ProbeInstruments {
     pub unresolved_udp: Vec<String>,
 }
 
-/// Splits `host:port` or `[v6]:port` without resolving anything.
-fn split_host_port(entry: &str) -> Option<(&str, u16)> {
-    let entry = entry.trim();
-    if let Some(rest) = entry.strip_prefix('[') {
-        let (host, rest) = rest.split_once(']')?;
-        let port = rest.strip_prefix(':')?.parse().ok()?;
-        return Some((host, port));
-    }
-    let (host, port) = entry.rsplit_once(':')?;
-    if host.contains(':') {
-        return None;
-    }
-    Some((host, port.parse().ok()?))
-}
-
 impl ProbeInstruments {
     /// Instruments that probe each node on its own address and nothing else.
     #[must_use]
@@ -181,15 +138,8 @@ impl ProbeInstruments {
         let mut udp_dns = Vec::new();
         let mut unresolved_udp = Vec::new();
         for entry in &settings.udp_dns {
-            if let Ok(ip) = entry.parse::<std::net::IpAddr>() {
-                udp_dns.push(SocketAddr::new(ip, 53));
-                continue;
-            }
-            match split_host_port(entry) {
-                Some((host, port)) => match host.parse::<std::net::IpAddr>() {
-                    Ok(ip) => udp_dns.push(SocketAddr::new(ip, port)),
-                    Err(_) => unresolved_udp.push(entry.clone()),
-                },
+            match ProbeSettings::dns_endpoint(entry) {
+                Some(addr) => udp_dns.push(addr),
                 None => unresolved_udp.push(entry.clone()),
             }
         }
@@ -282,7 +232,7 @@ impl Scheduler {
         let mut targets = Vec::new();
         for (election, rows) in self.router.elections_for_probes() {
             for row in rows {
-                if row.address.is_none() && row.node.detour().is_none() {
+                if !row.measurable() {
                     daer_observe::debug!(daer_observe::EventCode::HealthNodeUnprobeable, %election, node = %row.name, "node has no literal address; not probed");
                     continue;
                 }
@@ -319,7 +269,7 @@ impl Scheduler {
         if target.probe.mode == ProbeMode::Url {
             let Some(raw) = &target.probe.url else {
                 return ProbeResult {
-                    target: clone_target(target),
+                    target: target.clone(),
                     latency: None,
                     failure: Some(ProbeFailure::Check(CheckError::InvalidUrl(
                         "mode = \"url\" without a URL".to_owned(),
@@ -330,7 +280,7 @@ impl Scheduler {
                 Ok(url) => url,
                 Err(error) => {
                     return ProbeResult {
-                        target: clone_target(target),
+                        target: target.clone(),
                         latency: None,
                         failure: Some(ProbeFailure::Check(error)),
                     };
@@ -351,24 +301,24 @@ impl Scheduler {
             let outcome = tokio::time::timeout(timeout, async {
                 let established = target.node.connect(url.authority()).await?;
                 checker
-                    .check_through(established, &url)
+                    .check_candidate(established, &url, &target.node, &target.probe.udp_dns)
                     .await
                     .map_err(ProbeFailure::Check)
             })
             .await;
             return match outcome {
                 Ok(Ok(latency)) => ProbeResult {
-                    target: clone_target(target),
+                    target: target.clone(),
                     latency: Some(latency),
                     failure: None,
                 },
                 Ok(Err(failure)) => ProbeResult {
-                    target: clone_target(target),
+                    target: target.clone(),
                     latency: None,
                     failure: Some(failure),
                 },
                 Err(_) => ProbeResult {
-                    target: clone_target(target),
+                    target: target.clone(),
                     latency: None,
                     failure: Some(ProbeFailure::Check(CheckError::Timeout)),
                 },
@@ -392,18 +342,18 @@ impl Scheduler {
                     let elapsed = started.elapsed();
                     drop(established);
                     ProbeResult {
-                        target: clone_target(target),
+                        target: target.clone(),
                         latency: Some(TimeSpan::from_nanos(elapsed.as_nanos() as i64)),
                         failure: None,
                     }
                 }
                 Ok(Err(error)) => ProbeResult {
-                    target: clone_target(target),
+                    target: target.clone(),
                     latency: None,
                     failure: Some(ProbeFailure::Chain(error.to_string())),
                 },
                 Err(_) => ProbeResult {
-                    target: clone_target(target),
+                    target: target.clone(),
                     latency: None,
                     failure: Some(ProbeFailure::Check(CheckError::Timeout)),
                 },
@@ -428,12 +378,12 @@ impl Scheduler {
         };
         match latency {
             Ok(latency) => ProbeResult {
-                target: clone_target(target),
+                target: target.clone(),
                 latency: Some(latency),
                 failure: None,
             },
             Err(error) => ProbeResult {
-                target: clone_target(target),
+                target: target.clone(),
                 latency: None,
                 failure: Some(ProbeFailure::Check(error)),
             },
@@ -477,14 +427,28 @@ impl Scheduler {
         if targets.is_empty() {
             return Vec::new();
         }
-        // Concurrent, because a sweep of N nodes must take one probe timeout, not N.
-        let results = probe_all(self, &targets).await;
-        for result in &results {
+        // Publish each completed probe without waiting for the slowest candidate.
+        let mut pending: Vec<_> = targets
+            .iter()
+            .map(|target| Box::pin(self.probe(target)))
+            .collect();
+        let mut results = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            let result = std::future::poll_fn(|cx| {
+                for (index, probe) in pending.iter_mut().enumerate() {
+                    if let std::task::Poll::Ready(result) = probe.as_mut().poll(cx) {
+                        drop(pending.swap_remove(index));
+                        return std::task::Poll::Ready(result);
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
             self.last
                 .lock()
                 .await
                 .insert((result.target.election.clone(), result.target.dialer), now);
-            if let Err(error) = self.record(result).await {
+            if let Err(error) = self.record(&result).await {
                 daer_observe::warn!(daer_observe::EventCode::HealthProbeRecordFailed,
                     %error,
                     election = %result.target.election,
@@ -524,6 +488,7 @@ impl Scheduler {
                 }
                 (None, None) => {}
             }
+            results.push(result);
         }
         results
     }
@@ -596,90 +561,28 @@ fn probe_timeout(interval: Duration) -> Duration {
     (interval / 4).max(Duration::from_millis(200))
 }
 
-/// Runs every probe concurrently and collects the results that finished.
-///
-/// `probe` borrows the scheduler, so the futures cannot be spawned. They are collected into
-/// a `Vec` and driven together, which gives a sweep of N nodes one probe timeout rather
-/// than N — the property that matters when a group has twenty nodes and the interval is
-/// thirty seconds.
-async fn probe_all(scheduler: &Scheduler, targets: &[ProbeTarget]) -> Vec<ProbeResult> {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::Poll;
-
-    let mut futures: Vec<Pin<Box<dyn Future<Output = ProbeResult> + Send + '_>>> = targets
-        .iter()
-        .map(|target| {
-            let future: Pin<Box<dyn Future<Output = ProbeResult> + Send + '_>> =
-                Box::pin(scheduler.probe(target));
-            future
-        })
-        .collect();
-    let mut results = Vec::with_capacity(futures.len());
-    let mut pending = futures.len();
-    let mut done = vec![false; futures.len()];
-
-    std::future::poll_fn(|context| {
-        for (index, future) in futures.iter_mut().enumerate() {
-            if done[index] {
-                continue;
-            }
-            if let Poll::Ready(result) = future.as_mut().poll(context) {
-                results.push(result);
-                done[index] = true;
-                pending -= 1;
-            }
-        }
-        if pending == 0 {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-    results
-}
-
-fn clone_target(target: &ProbeTarget) -> ProbeTarget {
-    ProbeTarget {
-        election: target.election.clone(),
-        dialer: target.dialer,
-        name: target.name.clone(),
-        address: target.address,
-        udp: target.udp,
-        node: Arc::clone(&target.node),
-        probe: target.probe.clone(),
-    }
-}
-
-/// Spawns a scheduler for `router` unless probing is disabled or there is nothing probe.
+/// Spawns a scheduler for `router` unless probing is disabled or there is nothing to probe.
 ///
 /// Probe ids are allocated from `ids`, the daemon's process-wide allocator, so a restart
 /// after a reload cannot reuse an id from the previous scheduler.
 ///
-/// Returns `None` when every election disables probing or when no node has a literal
-/// address to probe.
+/// Returns `None` when there are no enabled, measurable targets.
 #[must_use]
 pub fn spawn(
     router: Arc<Router>,
     ids: Arc<daer_observe::Ids>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let interval = shortest_interval(&router).unwrap_or(Duration::ZERO);
-    if interval.is_zero() || !has_measurable_nodes(&router) {
-        let reason = if interval.is_zero() {
-            "check-interval is zero"
-        } else {
-            "no node has a measurable address"
-        };
+    let Some(interval) = shortest_interval(&router) else {
+        let reason = "no enabled, measurable targets";
         daer_observe::debug!(
             daer_observe::EventCode::DaemonHealthDisabled,
-            probes = with_interval(interval),
+            probes = 0usize,
             reason,
             "health probing not started; see election probe intervals and node addresses"
         );
         return None;
-    }
+    };
     let scheduler = Scheduler::new_with_ids(router, interval, ids);
     let mut shutdown = shutdown;
     Some(tokio::spawn(async move {
@@ -699,17 +602,10 @@ fn shortest_interval(router: &Router) -> Option<Duration> {
         .elections_for_probes()
         .into_iter()
         .flat_map(|(_, rows)| rows)
+        .filter(crate::decide::ProbeRow::measurable)
         .filter_map(|row| row.probe.interval.as_std())
         .filter(|interval| !interval.is_zero())
         .min()
-}
-
-fn with_interval(interval: Duration) -> String {
-    if interval.is_zero() {
-        "disabled by every election probe interval".to_owned()
-    } else {
-        format!("{interval:?}")
-    }
 }
 
 /// Builds the probe table for a router without exposing the election internals.
@@ -730,14 +626,17 @@ pub fn policy_needs_measurement(policy: daer_primitives::SelectionPolicy) -> boo
     !matches!(policy, daer_primitives::SelectionPolicy::Manual)
 }
 
-/// A node that a group cannot measure is still selectable by `fixed(0)`; this reports
-/// whether `Scheduler` would have anything to do.
+impl crate::decide::ProbeRow {
+    // URL checks use the production dialer, including its own DNS and detour.
+    fn measurable(&self) -> bool {
+        self.probe.mode == ProbeMode::Url || self.address.is_some() || self.node.detour().is_some()
+    }
+}
+
+/// Whether at least one enabled probe can reach its target.
 #[must_use]
 pub fn has_measurable_nodes(router: &Router) -> bool {
-    router
-        .probe_table()
-        .iter()
-        .any(|(_, rows)| !rows.is_empty())
+    shortest_interval(router).is_some()
 }
 
 /// A dialer that could not be resolved to a probe address.
@@ -787,18 +686,40 @@ mod tests {
     }
 
     #[test]
-    fn a_node_without_a_literal_address_is_skipped_rather_than_guessed() {
+    fn only_server_probes_require_a_literal_address_for_standalone_nodes() {
         // A domain-named node would need its own resolution; a probe that resolved
         // differently from the data path would measure the wrong destination.
-        let router = router(
-            "schema = 6\n\n[[node]]\nname = \"n\"\ntype = \"socks5\"\nserver = \"example.com\"\nport = 1080\n\n\
+        let src = "schema = 6\n\n[[node]]\nname = \"n\"\ntype = \"socks5\"\nserver = \"example.com\"\nport = 1080\n\n\
              [[group]]\nname = \"gg\"\n\n[[election]]\nname = \"g\"\ngroup = \"gg\"\ntype = \"min-moving-avg\"\n\n\
-             [routing]\ndefault = \"g\"\n",
-        );
-        let scheduler = Scheduler::new(router, Duration::from_secs(30));
+             [routing]\ndefault = \"g\"\n";
+        let router_server = router(src);
+        assert!(!has_measurable_nodes(&router_server));
+        let scheduler = Scheduler::new(router_server, Duration::from_secs(30));
         assert!(
             scheduler.targets().is_empty(),
             "a domain-named node must not be probed by guessing an address"
+        );
+        let url_router = router(&src.replace(
+            "[routing]",
+            "mode = 'url'\nurl = 'https://example.org/'\n[routing]",
+        ));
+        assert!(has_measurable_nodes(&url_router));
+        let targets = Scheduler::new(Arc::clone(&url_router), Duration::from_secs(30)).targets();
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].address.is_none());
+        let id = targets[0].dialer;
+        assert!(
+            !url_router.has_selection("g"),
+            "unmeasured nodes must not win"
+        );
+        url_router
+            .record("g", id, true, Some(TimeSpan::from_nanos(1000)))
+            .unwrap();
+        assert!(url_router.has_selection("g"));
+        url_router.record("g", id, false, None).unwrap();
+        assert!(
+            !url_router.has_selection("g"),
+            "a stale latency must not keep a failed node eligible"
         );
     }
 

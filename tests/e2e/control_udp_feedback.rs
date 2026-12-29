@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Client-side contract for the isolated dual-stack fixture in docs/dev/testing.md.
+//! Client-side contract for the isolated dual-stack fixture in docs/dev/guides/testing.md.
 //! An unrelated socket receiving an error or a retry receiving a second error falsifies attribution.
 //! Run this same binary on the daemon host and in its LAN client namespace.
 
@@ -53,7 +53,7 @@ fn silent(socket: &UdpSocket) {
 }
 
 #[test]
-#[ignore = "needs the isolated daer --udp-reject WAN/LAN fixture in docs/dev/testing.md"]
+#[ignore = "needs the isolated daer --udp-reject WAN/LAN fixture in docs/dev/guides/testing.md"]
 fn feedback_reaches_only_the_originating_socket_once() {
     let expect = |socket: &UdpSocket| match std::env::var("DAER_FEEDBACK_EXPECT").as_deref() {
         Ok("on") => assert_eq!(

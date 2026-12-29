@@ -41,7 +41,10 @@ OOMScoreAdjust=-100
 # mutates kernel state, and Type=notify above makes systemd wait for that gate. Running
 # `daer check` first repeated every subscription and rule-provider fetch on each start and
 # restart, doubling startup network work without adding a check.
-ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o --shutdown-timeout 5
+# Shutdown defaults to `--shutdown-timeout 0` (ADR-0066): detach immediately on `SIGTERM`
+# so restarts stay sub-second without blackholing new connections. Use `systemctl reload`
+# (`SIGHUP`) for zero-downtime configuration, rule, and subscription updates.
+ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o
 ExecReload=/usr/bin/kill -HUP $MAINPID
 # There is deliberately no ExecStopPost. TCX links are fd-owned, the ingress namespace is
 # private to the process, and host-global sysctls are operator prerequisites (ADR-0042).
@@ -58,10 +61,10 @@ RestartPreventExitStatus=78
 
 # Timeout configuration.
 # Startup includes the daemon's bounded wait for a default route (120s), so systemd's clock
-# must not expire first. Stopping drains live flows for at most the 5s passed above, then
-# tears down the namespace and datapath; 15s leaves room for that without masking a hang.
+# must not expire first. Stopping detaches the datapath and tears down the private ingress
+# immediately (ADR-0066); 10s leaves headroom for kernel cleanup without masking a hang.
 TimeoutStartSec=180
-TimeoutStopSec=15
+TimeoutStopSec=10
 # SIGTERM goes to the main process only; the final SIGKILL covers any helper child a stuck
 # teardown left behind, without signalling the daemon twice.
 KillMode=mixed

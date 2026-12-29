@@ -12,57 +12,31 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use daer_control::resolve_subscriptions_with;
-use daer_outbound::SocketConfig;
+use test_support::Scratch;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Serves one body for every request, then keeps the connection open until the
-/// client closes it.
+/// One bounded response per load, no persistent server.
 async fn serve_once(body: Vec<u8>) -> SocketAddr {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("binds");
     let address = listener.local_addr().expect("addr");
     tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let body = body.clone();
-            tokio::spawn(async move {
-                // Read the request head; the body is irrelevant to the response but
-                // the client will not start reading until the head is consumed.
-                let mut buffer = [0u8; 4096];
-                let mut seen = 0usize;
-                loop {
-                    match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(read) => {
-                            seen += read;
-                            if buffer[..read]
-                                .windows(4)
-                                .any(|window| window == b"\r\n\r\n")
-                            {
-                                break;
-                            }
-                            if seen > 64 * 1024 {
-                                return;
-                            }
-                        }
-                    }
-                }
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n\r\n",
-                    body.len()
-                );
-                if stream.write_all(head.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = stream.write_all(&body).await;
-                let _ = stream.shutdown().await;
-            });
-        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0_u8; 4096];
+            let mut seen = 0;
+            while seen < request.len() {
+                let n = stream.read(&mut request[seen..]).await.expect("read");
+                assert_ne!(n, 0);
+                seen += n;
+                if request[..seen].windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSubscription-Userinfo: total=4096; download=7\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes()).await.expect("head");
+            stream.write_all(&body).await.expect("body");
+        }).await.expect("local HTTP exchange");
     });
     address
 }
@@ -85,19 +59,25 @@ fn base64(input: &[u8]) -> String {
     out
 }
 
-fn config(url: &str) -> daer_config::Config {
-    daer_config::toml_config::load_str(&format!(
-        "schema = 6\n[[subscription]]\nname = \"airport\"\nurl = \"{url}\"\npersist = true\n"
-    ))
-    .expect("config")
+fn config(dir: &Scratch, address: SocketAddr, extra: &str) -> std::path::PathBuf {
+    dir.write_private(
+        "config.toml",
+        format!(
+            r#"schema = 6
+[[subscription]]
+name = "airport"
+url = "http://{address}/sub"
+persist = true
+{extra}
+"#
+        ),
+    )
 }
 
-fn temp_dir(name: &str) -> std::path::PathBuf {
-    let directory =
-        std::env::temp_dir().join(format!("daer-sub-e2e-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).expect("creates");
-    directory
+async fn load(dir: &Scratch, address: SocketAddr) -> daer_control::Resolved {
+    daer_control::load_resolved_with(&config(dir, address, ""), Duration::from_secs(5))
+        .await
+        .expect("load")
 }
 
 #[tokio::test]
@@ -108,21 +88,16 @@ async fn a_base64_subscription_becomes_a_node_pool() {
           trojan://pw@node.example.com:443?sni=node.example.com#t1",
     );
     let address = serve_once(body.into_bytes()).await;
-    let directory = temp_dir("base64");
+    let directory = Scratch::new("base64");
 
-    let mut configuration = config(&format!("http://{address}/sub"));
-    let resolution = resolve_subscriptions_with(
-        &mut configuration,
-        &directory,
-        Duration::from_secs(5),
-        SocketConfig::default(),
-    )
-    .await;
+    let loaded = load(&directory, address).await;
+    let resolution = loaded.subscriptions;
+    let configuration = loaded.config;
 
-    assert!(resolution.all_usable(), "{resolution:?}");
-    assert_eq!(resolution.from_subscription, 3);
+    assert_eq!(resolution.len(), 1);
+    assert_eq!(resolution[0].accepted, 3);
     assert_eq!(configuration.node.len(), 3);
-    // The name is what `sub(...)` / `subtag(...)` filters match on, so every node must carry one
+    // The name is what `sub(...)` filters match on, so every node must carry one
     // derived from its subscription.
     for node in &configuration.node {
         let name = node.name.as_deref().expect("named");
@@ -139,11 +114,10 @@ async fn a_base64_subscription_becomes_a_node_pool() {
 
     // The fetch was persisted, so the next start survives the endpoint going away.
     let cache = daer_outbound::subscription::Cache::new(
-        daer_control::cache_directory(&directory),
+        daer_control::cache_directory(directory.path()),
         "airport",
     );
-    assert_eq!(cache.read().expect("read").expect("present").len(), 3);
-    let _ = std::fs::remove_dir_all(&directory);
+    assert_eq!(cache.read().expect("read").expect("present").links.len(), 3);
 }
 
 #[tokio::test]
@@ -155,151 +129,230 @@ async fn a_sip008_subscription_becomes_shadowsocks_nodes() {
          "method":"chacha20-ietf-poly1305","password":"pw"}
     ]}"#;
     let address = serve_once(body.as_bytes().to_vec()).await;
-    let directory = temp_dir("sip008");
+    let directory = Scratch::new("sip008");
 
-    let mut configuration = config(&format!("http://{address}/sub"));
-    let resolution = resolve_subscriptions_with(
-        &mut configuration,
-        &directory,
-        Duration::from_secs(5),
-        SocketConfig::default(),
-    )
-    .await;
+    let loaded = load(&directory, address).await;
+    let resolution = loaded.subscriptions;
+    let configuration = loaded.config;
 
     assert_eq!(
-        resolution.subscriptions[0].format,
-        Some(daer_outbound::subscription::Format::Sip008)
+        resolution[0].format,
+        daer_outbound::subscription::Format::Sip008
     );
     assert_eq!(configuration.node.len(), 2);
     for node in &configuration.node {
         let property = daer_outbound::Property::from_node(node);
         assert_eq!(property.protocol, daer_outbound::Protocol::ShadowSocks);
     }
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[tokio::test]
 async fn the_cache_survives_the_endpoint_dying() {
     let body = base64(b"ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388#tokyo");
     let address = serve_once(body.into_bytes()).await;
-    let directory = temp_dir("survive");
+    let directory = Scratch::new("survive");
 
-    let mut first = config(&format!("http://{address}/sub"));
-    let resolution = resolve_subscriptions_with(
-        &mut first,
-        &directory,
-        Duration::from_secs(5),
-        SocketConfig::default(),
-    )
-    .await;
-    assert_eq!(resolution.from_subscription, 1);
+    let loaded = load(&directory, address).await;
+    let resolution = loaded.subscriptions;
+
+    assert_eq!(resolution[0].accepted, 1);
 
     // Now the endpoint refuses: port 1 on loopback, no server.
-    let mut second = config("http://127.0.0.1:1/sub");
-    let resolution = resolve_subscriptions_with(
-        &mut second,
-        &directory,
-        Duration::from_millis(500),
-        SocketConfig::default(),
-    )
-    .await;
+    let loaded = load(&directory, "127.0.0.1:1".parse().unwrap()).await;
+    let resolution = loaded.subscriptions;
+    let second = loaded.config;
 
     assert_eq!(second.node.len(), 1, "the cache supplied the node");
-    assert!(resolution.subscriptions[0].from_cache);
-    assert!(resolution.all_usable());
-    assert!(
-        resolution.subscriptions[0].error.is_some(),
-        "the fetch failure is reported alongside the cached nodes"
+    assert!(resolution[0].fallback.is_some());
+    assert_eq!(
+        resolution[0].format,
+        daer_outbound::subscription::Format::Base64
     );
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[tokio::test]
 async fn an_http_error_does_not_replace_a_good_cache() {
     // The failure that would silently break an operator's proxy at the next
     // restart: the endpoint returns an error page and the cache is clobbered.
-    let directory = temp_dir("error-page");
+    let directory = Scratch::new("error-page");
     let cache = daer_outbound::subscription::Cache::new(
-        daer_control::cache_directory(&directory),
+        daer_control::cache_directory(directory.path()),
         "airport",
     );
     cache
-        .write(&["ss://YWVzLTI1Ni1nY206cHc@9.9.9.9:8388#good".to_owned()])
+        .write(&daer_outbound::subscription::Snapshot {
+            metadata: Default::default(),
+            format: daer_outbound::subscription::Format::Plain,
+            rejected: 0,
+            fetched_at: 1,
+            links: vec!["ss://YWVzLTI1Ni1nY206cHc@9.9.9.9:8388#good".to_owned()],
+        })
         .expect("writes");
 
     // A server that answers 200 with an HTML page: decode fails, so nothing is
     // persisted and the old cache must still be there.
     let address = serve_once(b"<html>subscription expired</html>".to_vec()).await;
-    let mut configuration = config(&format!("http://{address}/sub"));
-    let resolution = resolve_subscriptions_with(
-        &mut configuration,
-        &directory,
-        Duration::from_secs(5),
-        SocketConfig::default(),
-    )
-    .await;
+    let loaded = load(&directory, address).await;
+    let resolution = loaded.subscriptions;
+    let configuration = loaded.config;
 
     assert_eq!(
         configuration.node.len(),
         1,
         "the cache still supplies a node"
     );
-    assert!(resolution.subscriptions[0].from_cache);
+    assert!(resolution[0].fallback.is_some());
     assert_eq!(
-        cache.read().expect("read").expect("present"),
+        cache.read().expect("read").expect("present").links,
         ["ss://YWVzLTI1Ni1nY206cHc@9.9.9.9:8388#good"],
         "the undecodable body must not overwrite the cache"
     );
-    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[tokio::test]
 async fn a_subscription_with_no_usable_node_is_not_a_silent_empty_group() {
-    // The subject changed when ADR-0030 landed: `vmess` is spoken now, so the fixture uses a
-    // scheme with no layer behind it. The property under test is unchanged — a pool must not
-    // look populated when every node in it is unselectable — and `vmess` moving out of that set
-    // is exactly what the *control* at the end of this test checks.
-    let body = base64(b"tuic://uuid@example.com:443\nvless://uuid@example.com:443");
-    let address = serve_once(body.into_bytes()).await;
-    let directory = temp_dir("unusable");
+    let dir = Scratch::new("unsupported");
+    let bad = b"tuic://secret@example.com:443#name\nvless://uuid@example.com:443";
+    let address = serve_once(bad.to_vec()).await;
+    let error = daer_control::load_resolved(&config(&dir, address, ""))
+        .await
+        .expect_err("no usable link");
+    assert!(error.to_string().contains("no supported"));
+    assert!(!error.to_string().contains("secret"));
+    let path = dir.join("persist.d/airport.sub");
+    assert!(!path.exists());
 
-    let mut configuration = config(&format!("http://{address}/sub"));
-    let resolution = resolve_subscriptions_with(
-        &mut configuration,
-        &directory,
-        Duration::from_secs(5),
-        SocketConfig::default(),
-    )
-    .await;
+    // A rejected slot must still reserve its canonical name during cache replay.
+    let mixed = b"REMARKS=Test\ntuic://secret@example.com:443#name\nss://YWVzLTI1Ni1nY206cHc@192.0.2.1:8388?udp=0&tfo=1#name";
+    let first = load(&dir, serve_once(mixed.to_vec()).await).await;
+    assert_eq!(first.config.node.len(), 1);
+    assert_eq!(first.config.node[0].label(), "@airport:name-2");
+    assert!(first.warnings.iter().any(|w| w.contains("tfo")));
+    assert_eq!(first.subscriptions[0].rejected, 1);
+    let good = std::fs::read(&path).unwrap();
+    let restored = load(&dir, serve_once(bad.to_vec()).await).await;
+    let report = &restored.subscriptions[0];
+    assert!(report.fallback.is_some());
+    assert!(report.fetched_at > 0);
+    assert_eq!(report.fetched_at, first.subscriptions[0].fetched_at);
+    assert_eq!(report.metadata.remarks.as_deref(), Some("Test"));
+    assert_eq!(
+        report.metadata.user_info.as_ref().unwrap().total,
+        Some(4096)
+    );
+    assert_eq!(restored.config.node, first.config.node);
+    assert_eq!(std::fs::read(path).unwrap(), good);
+}
 
-    // A link the schema cannot express never becomes a node: `Node::from_link` refuses it and
-    // the resolution logs why. That is the first half of "a pool must not look populated" —
-    // the *second* half is what the loop below checks, because a malformed `vless://` uuid does
-    // parse as a node and only the dialer refuses it.
-    assert_eq!(resolution.from_subscription, 1);
-    assert!(resolution.all_usable(), "vacuous: nothing was refused");
-    for node in &configuration.node {
-        let dialect = daer_outbound::NodeDialer::from_node(
-            node,
-            daer_outbound::DialerOptions::new(None, Duration::from_secs(1)),
-        );
-        match &node.endpoint {
-            // `tuic` has no layer: refused, and the reason names the scheme.
-            daer_config::NodeEndpoint::Unsupported { scheme, .. } => {
-                let error = dialect.expect_err("an unsupported scheme must not build a dialer");
-                assert!(
-                    error.to_string().contains(scheme),
-                    "the refusal must name {scheme:?}: {error}"
-                );
-            }
-            // `vless` has one, and a link with a malformed uuid is now refused by name rather
-            // than by "missing [node.reality]".
-            daer_config::NodeEndpoint::Vless(_) => {
-                let error = dialect.expect_err("a uuid-less vless node must not build a dialer");
-                assert!(error.to_string().contains("UUID"), "{error}");
-            }
-            other => panic!("unexpected node in this fixture: {other:?}"),
+#[tokio::test]
+async fn a_valid_link_that_empties_a_routed_pool_cannot_replace_the_cache() {
+    let dir = Scratch::new("pool");
+    let policy = r#"
+[[group]]
+name = "pool"
+filters = ["sub(airport) && protocol(ss) && !server('127.0.0.1') && udp(true)"]
+[[election]]
+name = "proxy"
+group = "pool"
+type = "min"
+[routing]
+default = "direct"
+[[routing.rule]]
+match = "dport(53)"
+action = "proxy"
+"#;
+    for (link, valid) in [
+        ("192.0.2.1:8388?udp=1", true),
+        ("127.0.0.1:8388?udp=1", false),
+        ("192.0.2.1:8388?udp=0", false),
+    ] {
+        let body = format!("ss://YWVzLTI1Ni1nY206cHc@{link}#node");
+        let address = serve_once(body.into_bytes()).await;
+        let result = daer_control::load_resolved(&config(&dir, address, policy)).await;
+        if valid {
+            result.expect("remote UDP node");
+        } else {
+            let error = result.expect_err("empty routed election");
+            assert!(format!("{error:#}").contains("no selectable candidates"));
         }
+        let snapshot = daer_outbound::subscription::Cache::new(dir.join("persist.d"), "airport")
+            .read()
+            .unwrap()
+            .unwrap();
+        assert!(snapshot.links[0].contains("192.0.2.1:8388?udp=1"));
     }
-    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[tokio::test]
+async fn snapshot_respects_udp_opt_out_in_both_inspection_and_elections() {
+    use daer_control::decide::{FlowProtocol, RouteOutcome};
+    let dir = Scratch::new("snapshot");
+    let path = config(
+        &dir,
+        "127.0.0.1:1".parse().unwrap(),
+        r#"
+[[group]]
+name = "pool"
+[[election]]
+name = "proxy"
+group = "pool"
+type = "min"
+[routing]
+default = "proxy"
+"#,
+    );
+    for (flag, outcome) in [
+        ("0", RouteOutcome::UdpUnsupported),
+        ("1", RouteOutcome::Forward),
+    ] {
+        let body = format!("ss://YWVzLTI1Ni1nY206cHc@192.0.2.1:8388?udp={flag}#one");
+        let decoded = daer_outbound::subscription::decode(body.as_bytes()).unwrap();
+        daer_outbound::subscription::Cache::new(dir.join("persist.d"), "airport")
+            .write(&daer_outbound::subscription::Snapshot::new(decoded))
+            .unwrap();
+        let resolved = daer_control::load_resolved(&path).await.unwrap();
+        assert!(resolved.subscriptions[0].fallback.is_some());
+        assert_eq!(resolved.candidate_indices("proxy").collect::<Vec<_>>(), [0]);
+        let router = daer_control::Router::new(
+            &resolved.config,
+            daer_control::GenerationId::new(1),
+            &daer_control::RouterOptions::default(),
+        )
+        .unwrap();
+        let explain = |proto| {
+            router.explain_flow(
+                "192.0.2.2:2000".parse().unwrap(),
+                "192.0.2.3:443".parse().unwrap(),
+                None,
+                proto,
+            )
+        };
+        assert_eq!(explain(FlowProtocol::Tcp).outcome, RouteOutcome::Forward);
+        let udp = explain(FlowProtocol::Udp);
+        assert_eq!(udp.outcome, outcome);
+        assert_eq!(udp.selected.unwrap().udp, flag == "1");
+    }
+    // A parseable URI in the retired line format must never be imported.
+    dir.write_private("persist.d/airport.sub", "socks5://192.0.2.1:1080#old");
+    let err = daer_control::load_resolved(&path).await.unwrap_err();
+    assert!(format!("{err:#}").contains("invalid snapshot"));
+}
+
+#[tokio::test]
+async fn an_unwritable_cache_reports_the_failure_without_losing_live_nodes() {
+    let dir = Scratch::new("cache-error");
+    dir.write_private("persist.d", "not a directory");
+    let address = serve_once(b"socks5://192.0.2.1:1080#one".to_vec()).await;
+    let loaded = load(&dir, address).await;
+    assert_eq!(loaded.config.node.len(), 1);
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("cannot create"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("persist.d")).unwrap(),
+        "not a directory"
+    );
 }

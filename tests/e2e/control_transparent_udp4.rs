@@ -40,7 +40,7 @@
 //! not a skip.
 //!
 //! For a disposable local run, use the privileged ingress command in
-//! [Testing §5](../../../docs/dev/testing.md#5-ignored-tests-and-privileged-gates) and
+//! [Testing §5](../../.docs/dev/guides/testing.md#5-ignored-tests-and-privileged-gates) and
 //! select the `control_transparent_udp4` module.
 
 use std::io;

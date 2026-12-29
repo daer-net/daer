@@ -5,7 +5,7 @@
 //! This test creates and deletes `daer0ns` and `daer0`/`daer0peer`, so it is gated on
 //! `DAER_NETNS_TEST=1` rather than running in the ordinary workspace suite. The privileged
 //! e2e job sets it; a developer can run it inside a disposable user namespace with the
-//! command in [Testing §5](../../../docs/dev/testing.md#5-ignored-tests-and-privileged-gates).
+//! command in [Testing §5](../../.docs/dev/guides/testing.md#5-ignored-tests-and-privileged-gates).
 //!
 //! The falsifiers are concrete: a namespace that is not created, a peer still visible in the
 //! host, a policy rule keyed by mark instead of ingress, a missing return route, a namespace
@@ -108,8 +108,6 @@ fn prepare_and_drop_the_private_ingress() {
         "the host must not keep a table-2023 rule: {host_rules}"
     );
 
-    let routes = daer_control::datapath::RouteTable::install(&ingress.namespace)
-        .expect("install policy routing");
     let rules = std::process::Command::new("ip")
         .args(["-n", "daer0ns", "-4", "rule", "show"])
         .output()
@@ -131,7 +129,6 @@ fn prepare_and_drop_the_private_ingress() {
         "the peer needs a return route: {route_text}"
     );
 
-    drop(routes);
     drop(ingress);
 
     let deadline = Instant::now() + Duration::from_secs(2);

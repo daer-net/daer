@@ -6,10 +6,12 @@
 //! nothing becomes routable by the domain the client actually asked for, and the bytes
 //! still reach the origin byte-for-byte.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use daer_control::{Generations, RouterOptions};
+use daer_dns::DnsSnooper;
 use daer_relay::{Accepted, Ingress, RelayError, Supervisor, serve_ingress};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -215,4 +217,213 @@ action = "direct"
         .expect("no sniff delay")
         .expect("the origin reported");
     assert_eq!(payload, hello);
+}
+
+/// Recording SOCKS5 server that captures the exact CONNECT destination (`ip:port` or
+/// `domain:port`) requested on the wire and echoes the first relayed client bytes.
+async fn recording_socks5_proxy() -> (
+    SocketAddr,
+    tokio::sync::oneshot::Receiver<(String, Vec<u8>)>,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("socks5 binds");
+    let addr = listener.local_addr().expect("socks5 addr");
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("socks5 accepts");
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting).await.expect("greeting");
+        let mut methods = vec![0u8; greeting[1] as usize];
+        stream.read_exact(&mut methods).await.expect("methods");
+        stream.write_all(&[5, 0]).await.expect("method reply");
+
+        let mut req = [0u8; 4];
+        stream.read_exact(&mut req).await.expect("connect header");
+        let target = match req[3] {
+            1 => {
+                let mut ip = [0u8; 4];
+                stream.read_exact(&mut ip).await.expect("ipv4");
+                let mut port = [0u8; 2];
+                stream.read_exact(&mut port).await.expect("port");
+                format!("{}:{}", Ipv4Addr::from(ip), u16::from_be_bytes(port))
+            }
+            3 => {
+                let mut len = [0u8; 1];
+                stream.read_exact(&mut len).await.expect("domain len");
+                let mut host = vec![0u8; len[0] as usize];
+                stream.read_exact(&mut host).await.expect("domain");
+                let mut port = [0u8; 2];
+                stream.read_exact(&mut port).await.expect("port");
+                format!(
+                    "{}:{}",
+                    String::from_utf8(host).expect("utf8 host"),
+                    u16::from_be_bytes(port)
+                )
+            }
+            other => panic!("unexpected SOCKS5 ATYP {other}"),
+        };
+        stream
+            .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("connect reply");
+
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.expect("relayed client bytes");
+        let _ = sender.send((target, buf[..n].to_vec()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    (addr, receiver)
+}
+
+async fn start_with_options(
+    config: &str,
+    destination: SocketAddr,
+    options: RouterOptions,
+) -> (SocketAddr, Supervisor) {
+    let config = daer_config::toml_config::load_str(config).expect("config loads");
+    let generations = Generations::new(&config, &options).expect("builds");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("binds");
+    let address = listener.local_addr().expect("addr");
+    let supervisor = Supervisor::new();
+    let ingress = PlainIngress {
+        listener,
+        destination,
+    };
+    let generation = generations.current();
+    let loop_supervisor = supervisor.clone();
+    tokio::spawn(async move {
+        let _ = serve_ingress(
+            &ingress,
+            generation.router(),
+            &loop_supervisor,
+            std::future::pending(),
+        )
+        .await;
+    });
+    (address, supervisor)
+}
+
+#[tokio::test]
+async fn uncorroborated_sniff_routes_by_sni_without_hijacking_proxy_destination() {
+    // Falsifier: a regression that rewrites proxy authority from any sniffed SNI (such as a
+    // REALITY decoy SNI or ECH outer SNI) sends `apple.com:443` instead of `45.76.47.177:443`.
+    let target_ip: SocketAddr = "45.76.47.177:443".parse().unwrap();
+
+    for (override_destination, expected_authority) in
+        [(false, "45.76.47.177:443"), (true, "apple.com:443")]
+    {
+        let (socks_addr, captured) = recording_socks5_proxy().await;
+        let override_line = if override_destination {
+            "override-destination = true"
+        } else {
+            ""
+        };
+        let config = format!(
+            r#"
+[[node]]
+name = "socks"
+type = "socks5"
+server = "127.0.0.1"
+port = {}
+
+[[election]]
+name = "proxy"
+type = "manual"
+node = "socks"
+
+[routing.sniff]
+enabled = true
+timeout = "200ms"
+{override_line}
+
+[routing]
+default = "block"
+
+[[routing.rule]]
+name = "apple-proxy"
+match = "domain(apple.com)"
+action = "proxy"
+"#,
+            socks_addr.port()
+        );
+        let (ingress_addr, _supervisor) =
+            start_with_options(&config, target_ip, RouterOptions::default()).await;
+
+        let mut client = TcpStream::connect(ingress_addr).await.expect("connects");
+        let hello = client_hello_with_sni("apple.com");
+        client.write_all(&hello).await.expect("writes");
+
+        let (authority, relayed) = tokio::time::timeout(Duration::from_secs(5), captured)
+            .await
+            .expect("proxy must receive connection")
+            .expect("proxy captured request");
+        assert_eq!(
+            authority, expected_authority,
+            "override-destination={override_destination}"
+        );
+        assert_eq!(relayed, hello, "peeking must preserve ClientHello bytes");
+    }
+}
+
+#[tokio::test]
+async fn dns_corroborated_sniff_disambiguates_proxy_destination_while_decoy_sni_does_not() {
+    let shared_ip: SocketAddr = "154.31.153.29:443".parse().unwrap();
+    let client_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    for (sni, expected_authority) in [
+        ("node1.example", "node1.example:443"),
+        ("decoy.example", "154.31.153.29:443"),
+    ] {
+        let snooper = Arc::new(DnsSnooper::default());
+        snooper.record(client_ip, shared_ip.ip(), "node1.example", 60);
+        snooper.record(client_ip, shared_ip.ip(), "node2.example", 60);
+        let (socks_addr, captured) = recording_socks5_proxy().await;
+        let config = format!(
+            r#"
+[[node]]
+name = "socks"
+type = "socks5"
+server = "127.0.0.1"
+port = {}
+
+[[election]]
+name = "proxy"
+type = "manual"
+node = "socks"
+
+[routing.sniff]
+enabled = true
+timeout = "200ms"
+
+[routing]
+default = "block"
+
+[[routing.rule]]
+name = "matched"
+match = "domain(node1.example, decoy.example)"
+action = "proxy"
+"#,
+            socks_addr.port()
+        );
+        let (ingress_addr, _supervisor) = start_with_options(
+            &config,
+            shared_ip,
+            RouterOptions::default().with_dns_snooper(Some(snooper)),
+        )
+        .await;
+
+        let mut client = TcpStream::connect(ingress_addr).await.expect("connects");
+        let hello = client_hello_with_sni(sni);
+        client.write_all(&hello).await.expect("writes");
+
+        let (authority, relayed) = tokio::time::timeout(Duration::from_secs(5), captured)
+            .await
+            .expect("proxy must receive connection")
+            .expect("proxy captured request");
+        assert_eq!(authority, expected_authority, "sni={sni}");
+        assert_eq!(relayed, hello);
+    }
 }

@@ -21,6 +21,7 @@ pub struct Dialer {
     latencies: LatenciesN,
     moving_average: MovingAverage,
     alive: bool,
+    probed: bool,
 }
 
 impl Dialer {
@@ -32,6 +33,7 @@ impl Dialer {
             latencies: LatenciesN::new(LATENCY_WINDOW),
             moving_average: MovingAverage::default(),
             alive: false,
+            probed: false,
         }
     }
 
@@ -51,6 +53,12 @@ impl Dialer {
         self.alive
     }
 
+    /// Whether this candidate has received at least one health probe result.
+    #[must_use]
+    pub fn has_been_probed(&self) -> bool {
+        self.probed
+    }
+
     /// Records one health-check result. Failures flip the alive flag and leave
     /// the latency history untouched, matching `markAvailable` /
     /// `markUnavailable` in the Go implementation.
@@ -60,6 +68,7 @@ impl Dialer {
             self.moving_average.update(latency);
         }
         self.alive = alive;
+        self.probed = true;
     }
 
     /// The number the selection policy ranks on (`snapshotLatencyForPolicy`).

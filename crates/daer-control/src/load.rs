@@ -24,9 +24,11 @@ use anyhow::Context;
 use daer_config::toml_config::{self, Loaded};
 use daer_outbound::SocketConfig;
 
-use crate::rule_provider::{RuleProviderResolution, resolve_rule_providers_with};
+use crate::candidates::CandidatePools;
+use crate::decide::dialer_options;
+use crate::rule_provider::{RuleProviderResolution, resolve_provider_list_with};
 use crate::subscription::{
-    DEFAULT_TIMEOUT as DEFAULT_LOAD_TIMEOUT, Resolution, resolve_subscriptions_with,
+    DEFAULT_TIMEOUT as DEFAULT_LOAD_TIMEOUT, ResolvedSubscription, resolve_subscriptions_with,
 };
 
 /// A configuration with every subscription resolved, plus what to tell the operator.
@@ -34,17 +36,23 @@ use crate::subscription::{
 pub struct Resolved {
     /// The parsed and resolved configuration.
     pub config: daer_config::Config,
+    pools: CandidatePools,
     /// Every file that contributed, entry first.
     pub files: Vec<PathBuf>,
     /// Warnings from the loader and from subscription resolution.
     pub warnings: Vec<String>,
     /// What the subscriptions produced, for a caller that wants to report it.
-    pub subscriptions: Resolution,
+    pub subscriptions: Vec<ResolvedSubscription>,
     /// What the rule providers produced (ADR-0014).
     pub rule_providers: RuleProviderResolution,
 }
 
 impl Resolved {
+    /// Configuration indices in election order, including the singleton form.
+    pub fn candidate_indices(&self, election: &str) -> impl Iterator<Item = usize> + '_ {
+        self.pools.indices(election)
+    }
+
     /// The directory the configuration lives in, which is where assets and the subscription
     /// cache are looked for.
     #[must_use]
@@ -68,35 +76,7 @@ pub async fn load_resolved(path: &Path) -> anyhow::Result<Resolved> {
     load_resolved_with_socket_config(path, DEFAULT_LOAD_TIMEOUT, SocketConfig::default()).await
 }
 
-/// Warns about groups that select no node.
-///
-/// # Why this lives in the loader rather than in a CLI subcommand
-///
-/// The daemon needs it for the same reason `daer config validate` does: a group with no members
-/// is a configuration that proxies nothing, and the operator has to learn that at load time from
-/// whichever entry point they used. It used to exist only in the validator, so `daer run` started
-/// happily on a configuration it could not serve and the only symptom was traffic going nowhere.
-///
-/// A group selecting nothing is a **warning**, not an error: an operator may be staging a
-/// subscription, and refusing to start would be a worse outcome than serving the rules that do
-/// work.
-pub fn warn_about_empty_groups(config: &daer_config::Config, warnings: &mut Vec<String>) {
-    for group in &config.group {
-        let matched = config
-            .node
-            .iter()
-            .filter(|node| group_mentions_node(group, node))
-            .count();
-        if matched == 0 {
-            warnings.push(format!(
-                "group {:?} selects no node from the {} declared node(s); every flow routed to \
-                 it will fail",
-                group.name,
-                config.node.len()
-            ));
-        }
-    }
-}
+/// Load with an explicit network timeout.
 ///
 /// # Errors
 ///
@@ -138,31 +118,49 @@ pub async fn load_resolved_with_socket_config(
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
 
     let mut config = config;
-    let subscriptions =
-        resolve_subscriptions_with(&mut config, &directory, timeout, socket_config.clone()).await;
-    if !subscriptions.subscriptions.is_empty() {
-        if subscriptions.all_usable() {
-            daer_observe::info!(
-                daer_observe::EventCode::SubscriptionSummary,
-                summary = %subscriptions.describe(),
-                nodes = subscriptions.from_subscription,
-                "subscriptions resolved"
-            );
-        } else {
-            let failed = subscriptions.failed().len();
-            let total = subscriptions.subscriptions.len();
-            anyhow::bail!(
-                "{failed} of {total} subscription(s) produced no node and no cache could supply \
-                 one: {}",
-                subscriptions.describe()
-            );
-        }
+    let options = dialer_options(&config, None)?;
+    // Subscriptions mutate `config.node`; rule providers only read `config.rule_provider`.
+    // Resolving both concurrently overlaps local DRB SHA-256/decode with network fetches.
+    let provider_specs = config.rule_provider.clone();
+    let (staged, rule_providers) = tokio::join!(
+        resolve_subscriptions_with(
+            &mut config,
+            &directory,
+            timeout,
+            socket_config.clone(),
+            &options,
+        ),
+        resolve_provider_list_with(&provider_specs, &directory, timeout, socket_config),
+    );
+    let staged = staged?;
+    let subscriptions = staged.reports;
+    warnings.extend(staged.warnings);
+    for report in &subscriptions {
+        daer_observe::info!(daer_observe::EventCode::SubscriptionSummary,
+            summary = %report, nodes = report.accepted, "subscription resolved");
     }
 
     daer_config::validate::validate_chain_graph(&config).context("invalid configuration")?;
 
-    let rule_providers =
-        resolve_rule_providers_with(&config, &directory, timeout, socket_config).await;
+    let pools = CandidatePools::compile(&config)?;
+    warnings.extend(pools.warnings(&config));
+    // Imported standalone leaves already passed the transport constructor. Validate
+    // every other node against its actual chain, even outside an election.
+    let mut graph = daer_outbound::NodeGraph::new(&config.node, options)?;
+    for (index, node) in config.node.iter().enumerate() {
+        if node.subscription.is_none() || node.detour.is_some() {
+            graph.build(index).map_err(|error| {
+                daer_config::ConfigError::new(
+                    "node",
+                    format!(
+                        "node {:?} cannot be selected by this build: {error}",
+                        node.label()
+                    ),
+                )
+            })?;
+        }
+    }
+
     if !rule_providers.providers.is_empty() {
         if rule_providers.all_usable() {
             daer_observe::info!(
@@ -181,41 +179,17 @@ pub async fn load_resolved_with_socket_config(
         }
     }
 
-    warn_about_empty_groups(&config, &mut warnings);
+    for (cache, snapshot) in staged.writes {
+        if let Err(error) = cache.write(&snapshot) {
+            warnings.push(error.to_string());
+        }
+    }
     Ok(Resolved {
+        pools,
         config,
         files,
         warnings,
         subscriptions,
         rule_providers,
     })
-}
-
-/// Whether `group`'s filters admit `node`.
-///
-/// Shared by the daemon (which builds the group), `daer config validate` (which warns about an
-/// empty group) and `daer route nodes`, so all three agree about the node pool. The subscription
-/// provenance is part of the property for exactly that reason: a `subtag(...)` filter that read
-/// `""` made the validator and the data path disagree about which nodes a group contains.
-pub fn group_mentions_node(group: &daer_config::Group, node: &daer_config::Node) -> bool {
-    if group.filters.is_empty() {
-        return true;
-    }
-    let property = daer_outbound::Property::from_node(node);
-    let filters: Vec<Vec<daer_config::Function>> = group
-        .filters
-        .iter()
-        .map(|filter| filter.functions.clone())
-        .collect();
-    let annotations: Vec<Vec<daer_config::Param>> = group
-        .filters
-        .iter()
-        .map(|filter| filter.annotate.clone())
-        .collect();
-    let Ok(set) = daer_outbound::FilterSet::compile(&filters, &annotations) else {
-        // A filter that does not compile is reported by `validate_groups`.
-        return true;
-    };
-    set.matches(&property.name, &property.subscription_name)
-        .is_some()
 }

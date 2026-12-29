@@ -1,17 +1,19 @@
 # Scripts
 
 These scripts install daer, verify delivery and observe a running service.
-The [test harness](../docs/dev/testing.md) lives under `tests/`. Its isolated
+The [test harness](../docs/dev/guides/testing.md) lives under `tests/`. Its isolated
 fixtures reuse the same delivery and load checks as site acceptance.
 
 ## Layout
 
 | Path | Runs as | Entry point | Answers |
 | :--- | :--- | :--- | :--- |
+| `dev.py` | user | `python3 scripts/dev.py doctor` | Checks worktree dependency sources and index hygiene. |
+| `e2e_vm.py` | user | `cargo xtask e2e vm` | Packages the existing privileged gates for offline KVM execution. |
 | `install.sh` | user; `sudo` for backup/copy/rollback | `scripts/install.sh` | Builds from source or downloads prebuilt binaries with `--release` or checks a local package with `--archive FILE SHA256`, backs up any existing install under `/var/lib/daer/backups`, installs under `/usr`, and reloads the systemd unit. Supports `--rollback [BACKUP]` and `--list-backups`. |
 | `delivery-check.sh` | root (`sudo`); `--preflight` as user | direct | Manual release gate: real daemon, real TCX, a real node, and the `SIGKILL` lifetime proof. Needs a site config and a disposable host. |
 | `delivery.py` | root in the delivery fixture | via `delivery-check.sh` | Correlates the request endpoints, routing decision, node selection and clean completion. Checks network cleanup and direct traffic after termination. |
-| `soak.py` | daemon owner with access to the process and status socket | `python3 scripts/soak.py` | Samples externally supplied traffic and verifies resource budgets and drain. See [service acceptance](../docs/dev/testing.md#automated-service-acceptance). |
+| `soak.py` | daemon owner with access to the process and status socket | `python3 scripts/soak.py` | Samples externally supplied traffic and verifies resource budgets and drain. See [service acceptance](../docs/dev/guides/testing.md#automated-service-acceptance). |
 | `rules/dat_to_rules.py` | user | `python3 scripts/rules/dat_to_rules.py` | Converts a legacy `geoip.dat` / `geosite.dat` into Canonical Rule Source (`.rules`). It is a producer tool, not a test runner. |
 
 ## Install

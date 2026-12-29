@@ -36,7 +36,7 @@ use daer_relay::{
     TransparentDatagramListener, TransparentListener, serve_parallel,
 };
 
-use crate::decide::{Router, RouterOptions};
+use crate::decide::{CompiledRouting, Router, RouterOptions};
 use crate::generation::{Generations, ReloadError};
 
 /// What the datapath needs to know about this run.
@@ -221,95 +221,89 @@ impl daer_relay::inbound::ReplySocketFactory for IngressReplySockets {
     }
 }
 
-impl Daemon {
-    /// Binds the transparent port and compiles the first generation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the listener error when the port cannot be bound (it needs
-    /// `IP_TRANSPARENT`, so this is where a missing capability shows up first), and a
-    /// [`ReloadError`] when the configuration does not compile.
-    pub fn bind(config: &Config, options: &RouterOptions) -> Result<Self, BindError> {
-        Self::bind_in(config, options, None)
-    }
+/// Bound transparent TCP and UDP listeners, prior to publishing `gen1`.
+///
+/// Separating listener binding from [`Generations`] construction lets `daer run` bind the
+/// transparent sockets inside `daer0ns`, attach the eBPF datapath (publishing those socket
+/// fds into `listen_socket_map`), and then build `gen1` **once** with the live
+/// [`crate::decide::KernelObserver`] already attached (ADR-0066).
+pub struct BoundListeners {
+    listener: TransparentListener,
+    port: u16,
+    ids: Arc<daer_observe::Ids>,
+    datagrams: Option<Arc<dyn DatagramIngress>>,
+    datagram_stats: Option<Arc<DatagramCounters>>,
+    /// Declared after the sockets so Rust closes the listener fds before dropping `daer0ns`.
+    ingress: Option<crate::netns::PreparedIngress>,
+}
 
-    /// Binds the transparent port inside `ingress`, if one is supplied.
-    ///
-    /// The ingress is the private namespace from [`crate::netns::PreparedIngress`]. The
-    /// listener must be created there: a socket belongs to the network namespace that was
-    /// current when it was created, and `bpf_sk_assign` can only hand a packet to a socket
-    /// in the namespace the packet is delivered in. The daemon takes ownership of the
-    /// ingress so the topology used for binding and the topology used for attachment are
-    /// the same value.
+impl std::fmt::Debug for BoundListeners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundListeners")
+            .field("port", &self.port)
+            .field("has_datagrams", &self.datagrams.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BoundListeners {
+    /// Binds both TCP and UDP transparent sockets inside `ingress` (in a single `setns(2)`
+    /// thread when a private ingress is present) or in the host namespace when `None`.
     ///
     /// # Errors
     ///
-    /// Same as [`Self::bind`]. A failure to enter the namespace is reported as a listener
-    /// bind error, because from the caller's point of view the port could not be bound
-    /// where it needs to live.
-    pub fn bind_in(
-        config: &Config,
-        options: &RouterOptions,
+    /// Returns [`BindError::Ingress`] when the TCP listener cannot be bound. A UDP bind
+    /// failure is logged at `WARN` so TCP proxying still works under `--no-datapath`;
+    /// [`Self::listeners`] refuses datapath attachment if UDP sockets are missing.
+    pub fn bind(
         ingress: Option<crate::netns::PreparedIngress>,
+        socket_mark: Option<u32>,
     ) -> Result<Self, BindError> {
         let namespace = ingress
             .as_ref()
             .map(|ingress| Arc::clone(&ingress.namespace));
-        let socket_mark = options.so_mark;
         let ids = Arc::new(daer_observe::Ids::new());
-        // Bound before the object is loaded: the sockets go into `listen_socket_map`, so they
-        // have to exist first. Binding does not accept, so no flow is served before the datapath
-        // exists.
-        let listener = match &namespace {
+
+        // Bind both TCP and UDP sockets inside a single `setns(2)` thread so UDP shares the
+        // ephemeral port chosen by TCP without spawning a second namespace thread.
+        let (listener, datagrams_result) = match &namespace {
             Some(namespace) => {
                 let handle = tokio::runtime::Handle::current();
                 namespace
                     .with(move || {
                         let _entered = handle.enter();
-                        TransparentListener::bind_with_options(Ipv4Addr::UNSPECIFIED, socket_mark)
+                        let tcp = TransparentListener::bind_with_options(
+                            Ipv4Addr::UNSPECIFIED,
+                            socket_mark,
+                        )?;
+                        let port = tcp.port();
+                        let udp = TransparentDatagramListener::bind_with_options(
+                            Ipv4Addr::UNSPECIFIED,
+                            port,
+                            socket_mark,
+                        );
+                        Ok::<_, RelayError>((tcp, udp))
                     })
                     .map_err(|error| BindError::Ingress(RelayError::Socket(error)))?
                     .map_err(BindError::Ingress)?
             }
-            None => TransparentListener::bind_with_options(Ipv4Addr::UNSPECIFIED, socket_mark)
-                .map_err(BindError::Ingress)?,
+            None => {
+                let tcp =
+                    TransparentListener::bind_with_options(Ipv4Addr::UNSPECIFIED, socket_mark)
+                        .map_err(BindError::Ingress)?;
+                let port = tcp.port();
+                let udp = TransparentDatagramListener::bind_with_options(
+                    Ipv4Addr::UNSPECIFIED,
+                    port,
+                    socket_mark,
+                );
+                (tcp, udp)
+            }
         };
+
         let listener = listener.with_ids(Arc::clone(&ids));
         let port = listener.port();
-        let generations = Generations::new(config, options).map_err(BindError::Config)?;
-        // The datagram half. A failure here is not fatal: the box can still proxy TCP, and a
-        // daemon that refuses to start because UDP could not bind would take a working proxy
-        // down over a secondary transport.
-        //
-        // It binds on the TCP listener's port, not on a second ephemeral one. `tproxy to
-        // :<port>` — the topology the deployment guide documents and the privileged UDP
-        // tests install — names one port for both transports, so a datagram listener on a
-        // different number is invisible to every redirect and all UDP is silently dropped
-        // (the failure `control_transparent_udp4/6` reported as `relay stats: all zero`).
-        // TCP and UDP have disjoint port spaces, so sharing the number is legal.
-        let datagrams = match &namespace {
-            Some(namespace) => {
-                let handle = tokio::runtime::Handle::current();
-                namespace
-                    .with(move || {
-                        let _entered = handle.enter();
-                        TransparentDatagramListener::bind_with_options(
-                            Ipv4Addr::UNSPECIFIED,
-                            port,
-                            socket_mark,
-                        )
-                    })
-                    .map_err(|error| BindError::Ingress(RelayError::Socket(error)))?
-                    .map_err(BindError::Ingress)
-            }
-            None => TransparentDatagramListener::bind_with_options(
-                Ipv4Addr::UNSPECIFIED,
-                port,
-                socket_mark,
-            )
-            .map_err(BindError::Ingress),
-        };
-        let datagrams = match datagrams {
+        let datagrams = match datagrams_result {
             Ok(listener) => {
                 let listener = match &namespace {
                     Some(namespace) => listener.with_reply_factory(Arc::new(IngressReplySockets {
@@ -331,17 +325,131 @@ impl Daemon {
                 None
             }
         };
+        let datagram_stats = datagrams
+            .as_ref()
+            .map(|_| Arc::new(DatagramCounters::default()));
         Ok(Self {
             listener,
             port,
-            generations: Arc::new(generations),
             ids,
-            supervisor: Supervisor::new(),
-            datapath: DatapathStatus::default(),
-            datagrams: datagrams.clone(),
-            datagram_stats: datagrams.map(|_| Arc::new(DatagramCounters::default())),
+            datagrams,
+            datagram_stats,
             ingress,
         })
+    }
+
+    /// The bound transparent port shared by TCP and UDP.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The private ingress these listeners were bound inside, if any.
+    #[must_use]
+    pub fn ingress(&self) -> Option<&crate::netns::PreparedIngress> {
+        self.ingress.as_ref()
+    }
+
+    /// The four socket file descriptors required by `listen_socket_map`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses datapath attachment when either UDP socket is absent (ADR-0013).
+    pub fn listeners(&self) -> Result<daer_ebpf::Listeners, String> {
+        extract_listeners(&self.listener, self.datagrams.as_ref())
+    }
+}
+
+fn extract_listeners(
+    listener: &TransparentListener,
+    datagrams: Option<&Arc<dyn DatagramIngress>>,
+) -> Result<daer_ebpf::Listeners, String> {
+    let Some(datagrams) = datagrams else {
+        return Err(
+            "the UDP relay is not bound, so the datapath has no datagram listener to \
+             assign a redirected datagram to; refusing to attach rather than dropping \
+             every UDP flow (see the WARN about the datagram socket)"
+                .to_owned(),
+        );
+    };
+    let Some(udp4) = datagrams.raw_fd() else {
+        return Err(
+            "the datagram ingress cannot expose an IPv4 socket fd, so the datapath \
+             cannot assign redirected IPv4 datagrams to it"
+                .to_owned(),
+        );
+    };
+    let Some(udp6) = datagrams.raw_fd_v6() else {
+        return Err(
+            "the datagram ingress cannot expose an IPv6 socket fd, so the datapath \
+             cannot assign redirected IPv6 datagrams to it"
+                .to_owned(),
+        );
+    };
+    Ok(daer_ebpf::Listeners {
+        tcp4: listener.raw_fd_v4(),
+        udp4,
+        tcp6: listener.raw_fd_v6(),
+        udp6,
+    })
+}
+
+impl Daemon {
+    /// Binds the transparent port and compiles the first generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the listener error when the port cannot be bound (it needs
+    /// `IP_TRANSPARENT`, so this is where a missing capability shows up first), and a
+    /// [`ReloadError`] when the configuration does not compile.
+    pub fn bind(config: &Config, options: &RouterOptions) -> Result<Self, BindError> {
+        Self::bind_in(config, options, None)
+    }
+
+    /// Binds the transparent port inside `ingress`, if one is supplied, and builds `gen1`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::bind`].
+    pub fn bind_in(
+        config: &Config,
+        options: &RouterOptions,
+        ingress: Option<crate::netns::PreparedIngress>,
+    ) -> Result<Self, BindError> {
+        let bound = BoundListeners::bind(ingress, options.so_mark)?;
+        let generations = Generations::new(config, options).map_err(BindError::Config)?;
+        Ok(Self::from_bound_generations(bound, generations))
+    }
+
+    /// Builds `gen1` from pre-compiled routing rules and attaches it to already-bound
+    /// transparent listeners.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BindError::Config`] when building `gen1` fails.
+    pub fn from_bound_compiled(
+        bound: BoundListeners,
+        config: &Config,
+        compiled: CompiledRouting,
+        options: &RouterOptions,
+    ) -> Result<Self, BindError> {
+        let generations =
+            Generations::new_from_compiled(config, compiled, options).map_err(BindError::Config)?;
+        Ok(Self::from_bound_generations(bound, generations))
+    }
+
+    fn from_bound_generations(bound: BoundListeners, generations: Generations) -> Self {
+        Self {
+            listener: bound.listener,
+            port: bound.port,
+            generations: Arc::new(generations),
+            ids: bound.ids,
+            supervisor: Supervisor::new(),
+            datapath: DatapathStatus::default(),
+            datagrams: bound.datagrams,
+            datagram_stats: bound.datagram_stats,
+            ingress: bound.ingress,
+        }
     }
 
     /// The current generation, pinned into an `Arc`.
@@ -394,34 +502,7 @@ impl Daemon {
     /// in its `listen_socket_map` slot is shot after the datapath has already taken it off
     /// the direct path, which looks exactly like a network outage.
     pub fn listeners(&self) -> Result<daer_ebpf::Listeners, String> {
-        let Some(datagrams) = self.datagrams.as_ref() else {
-            return Err(
-                "the UDP relay is not bound, so the datapath has no datagram listener to \
-                 assign a redirected datagram to; refusing to attach rather than dropping \
-                 every UDP flow (see the WARN about the datagram socket)"
-                    .to_owned(),
-            );
-        };
-        let Some(udp4) = datagrams.raw_fd() else {
-            return Err(
-                "the datagram ingress cannot expose an IPv4 socket fd, so the datapath \
-                 cannot assign redirected IPv4 datagrams to it"
-                    .to_owned(),
-            );
-        };
-        let Some(udp6) = datagrams.raw_fd_v6() else {
-            return Err(
-                "the datagram ingress cannot expose an IPv6 socket fd, so the datapath \
-                 cannot assign redirected IPv6 datagrams to it"
-                    .to_owned(),
-            );
-        };
-        Ok(daer_ebpf::Listeners {
-            tcp4: self.listener.raw_fd_v4(),
-            udp4,
-            tcp6: self.listener.raw_fd_v6(),
-            udp6,
-        })
+        extract_listeners(&self.listener, self.datagrams.as_ref())
     }
 
     /// Runs the accept loop until `shutdown` resolves.

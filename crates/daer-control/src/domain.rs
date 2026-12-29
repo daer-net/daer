@@ -80,7 +80,14 @@ pub enum NamedDetail {
     /// The DNS snooper had exactly one live candidate.
     UniqueCandidate,
     /// Payload sniffing recovered the name.
-    Sniffed { protocol: Protocol, bytes: usize },
+    Sniffed {
+        protocol: Protocol,
+        bytes: usize,
+        /// True when the DNS snooper had observed this exact domain for `(client, ip)` among
+        /// multiple candidates, so sniffing disambiguated an existing DNS mapping rather than
+        /// introducing an uncorroborated L7 name.
+        dns_corroborated: bool,
+    },
 }
 
 /// Why no domain was available.
@@ -170,6 +177,42 @@ impl DomainOutcome {
         }
     }
 
+    /// Selects the dial target (`host:port` or literal `ip:port`) for a proxy outbound.
+    ///
+    /// Provenance decides whether the recovered domain may replace the client's destination IP:
+    /// - `FakeIp`: destination IP is synthetic (`198.18.0.0/15`), so the domain is mandatory.
+    /// - `DnsSnooper`: the client resolved this domain through `daer-dns`.
+    /// - `Sniff` with `dns_corroborated = true`: sniffing disambiguated an ambiguous
+    ///   `DnsSnooper` candidate set for `(client, destination.ip())`.
+    /// - `Sniff` with `dns_corroborated = false`: the payload name has no DNS corroboration
+    ///   (literal IP, DoH, REALITY decoy SNI, TLS ECH outer SNI, custom Host); the literal
+    ///   destination IP is preserved unless `override_destination` is explicitly enabled.
+    #[must_use]
+    pub fn proxy_authority(&self, destination: SocketAddr, override_destination: bool) -> String {
+        match self {
+            Self::Named {
+                domain,
+                source: DomainSource::FakeIp | DomainSource::DnsSnooper,
+                ..
+            } => format!("{domain}:{}", destination.port()),
+            Self::Named {
+                domain,
+                source: DomainSource::Sniff,
+                detail:
+                    NamedDetail::Sniffed {
+                        dns_corroborated: true,
+                        ..
+                    },
+            } => format!("{domain}:{}", destination.port()),
+            Self::Named {
+                domain,
+                source: DomainSource::Sniff,
+                ..
+            } if override_destination => format!("{domain}:{}", destination.port()),
+            Self::Named { .. } | Self::Unnamed { .. } => destination.to_string(),
+        }
+    }
+
     /// A one-line description for the flow log.
     #[must_use]
     pub fn describe(&self) -> String {
@@ -181,8 +224,21 @@ impl DomainOutcome {
             } => match detail {
                 NamedDetail::Exact => format!("source={source} domain={domain}"),
                 NamedDetail::UniqueCandidate => format!("source={source} domain={domain}"),
-                NamedDetail::Sniffed { protocol, bytes } => {
-                    format!("source={source} protocol={protocol} domain={domain} after={bytes}B")
+                NamedDetail::Sniffed {
+                    protocol,
+                    bytes,
+                    dns_corroborated,
+                } => {
+                    if *dns_corroborated {
+                        format!(
+                            "source={source} protocol={protocol} domain={domain} \
+                             dns_corroborated=true after={bytes}B"
+                        )
+                    } else {
+                        format!(
+                            "source={source} protocol={protocol} domain={domain} after={bytes}B"
+                        )
+                    }
                 }
             },
             Self::Unnamed { reason } => format!("source=none reason={reason}"),
@@ -195,6 +251,8 @@ impl DomainOutcome {
 pub struct DomainPlan {
     /// `None` means payload inspection is disabled.
     sniff_timeout: Option<Duration>,
+    /// Whether an uncorroborated sniffed domain may override a proxy dial destination.
+    override_destination: bool,
     dns_service: bool,
     fake_ip: bool,
     domain_rules: bool,
@@ -256,6 +314,17 @@ impl DomainPlan {
             }
         };
 
+        let override_destination = match (enabled, sniff.override_destination) {
+            (false, Some(_)) => {
+                return Err(DomainPlanError::new(
+                    "routing.sniff.override-destination: enabled = false does not inspect \
+                     payload; remove override-destination",
+                ));
+            }
+            (true, Some(value)) => value,
+            (_, None) => false,
+        };
+
         let dns_service = config.dns.is_active();
         let fake_ip = config.dns.fake_ip.enabled;
         if fake_ip && !dns_service {
@@ -271,7 +340,11 @@ impl DomainPlan {
         }
 
         let mut warnings = Vec::new();
-        if !domain_rules && (sniff.enabled.is_some() || sniff.timeout.is_some()) {
+        if !domain_rules
+            && (sniff.enabled.is_some()
+                || sniff.timeout.is_some()
+                || sniff.override_destination.is_some())
+        {
             warnings.push(
                 "routing.sniff is unused: the configuration has no domain(...) rule".to_owned(),
             );
@@ -293,6 +366,7 @@ impl DomainPlan {
 
         Ok(Self {
             sniff_timeout,
+            override_destination,
             dns_service,
             fake_ip,
             domain_rules,
@@ -310,6 +384,12 @@ impl DomainPlan {
     #[must_use]
     pub const fn sniff_timeout(&self) -> Option<Duration> {
         self.sniff_timeout
+    }
+
+    /// Whether an uncorroborated sniffed domain may replace the destination when dialing a proxy.
+    #[must_use]
+    pub const fn override_destination(&self) -> bool {
+        self.override_destination
     }
 
     /// Whether the built-in DNS server listens.
@@ -341,7 +421,13 @@ impl DomainPlan {
     pub fn describe(&self) -> String {
         let sniff = self.sniff_timeout.map_or_else(
             || "off".to_owned(),
-            |timeout| format!("tcp {timeout:?}, udp first datagram"),
+            |timeout| {
+                if self.override_destination {
+                    format!("tcp {timeout:?}, udp first datagram, override-destination=on")
+                } else {
+                    format!("tcp {timeout:?}, udp first datagram")
+                }
+            },
         );
         format!(
             "dns={}, fake-ip={}, domain-rules={}, sniff={sniff}",
@@ -485,7 +571,8 @@ impl DomainResolver {
                         reason: UnnamedReason::AmbiguousDnsMapping { candidates },
                     };
                 };
-                self.sniff_tcp(stream, timeout).await
+                self.sniff_tcp(stream, source, destination, timeout, true)
+                    .await
             }
             DomainLookup::Missing => {
                 let Some(timeout) = self.plan.sniff_timeout else {
@@ -493,7 +580,8 @@ impl DomainResolver {
                         reason: UnnamedReason::NoDnsMapping,
                     };
                 };
-                self.sniff_tcp(stream, timeout).await
+                self.sniff_tcp(stream, source, destination, timeout, false)
+                    .await
             }
         }
     }
@@ -523,7 +611,7 @@ impl DomainResolver {
                         reason: UnnamedReason::AmbiguousDnsMapping { candidates },
                     };
                 }
-                self.sniff_datagram(payload)
+                self.sniff_datagram(source, destination, payload, true)
             }
             DomainLookup::Missing => {
                 if self.plan.sniff_timeout.is_none() {
@@ -531,22 +619,51 @@ impl DomainResolver {
                         reason: UnnamedReason::NoDnsMapping,
                     };
                 }
-                self.sniff_datagram(payload)
+                self.sniff_datagram(source, destination, payload, false)
             }
         }
     }
 
-    async fn sniff_tcp(&self, stream: &TcpStream, timeout: Duration) -> DomainOutcome {
+    fn is_dns_corroborated(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        domain: &str,
+        had_ambiguous_dns: bool,
+    ) -> bool {
+        had_ambiguous_dns
+            && self
+                .snooper
+                .as_ref()
+                .is_some_and(|snooper| snooper.contains(source.ip(), destination.ip(), domain))
+    }
+
+    async fn sniff_tcp(
+        &self,
+        stream: &TcpStream,
+        source: SocketAddr,
+        destination: SocketAddr,
+        timeout: Duration,
+        had_ambiguous_dns: bool,
+    ) -> DomainOutcome {
         match sniff::sniff_stream(stream, timeout).await {
             SniffOutcome::Named {
                 name,
                 protocol,
                 bytes,
-            } => DomainOutcome::Named {
-                domain: name,
-                source: DomainSource::Sniff,
-                detail: NamedDetail::Sniffed { protocol, bytes },
-            },
+            } => {
+                let dns_corroborated =
+                    self.is_dns_corroborated(source, destination, &name, had_ambiguous_dns);
+                DomainOutcome::Named {
+                    domain: name,
+                    source: DomainSource::Sniff,
+                    detail: NamedDetail::Sniffed {
+                        protocol,
+                        bytes,
+                        dns_corroborated,
+                    },
+                }
+            }
             SniffOutcome::Unnamed(reason) => DomainOutcome::Unnamed {
                 reason: match reason {
                     SniffUnnamed::NotSniffable => UnnamedReason::NotSniffable,
@@ -560,21 +677,32 @@ impl DomainResolver {
         }
     }
 
-    fn sniff_datagram(&self, payload: &[u8]) -> DomainOutcome {
+    fn sniff_datagram(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+        had_ambiguous_dns: bool,
+    ) -> DomainOutcome {
         if payload.is_empty() {
             return DomainOutcome::Unnamed {
                 reason: UnnamedReason::EmptyDatagram,
             };
         }
         match daer_sniff::sniff(payload) {
-            daer_sniff::Sniffed::Domain { name, protocol } => DomainOutcome::Named {
-                domain: name,
-                source: DomainSource::Sniff,
-                detail: NamedDetail::Sniffed {
-                    protocol,
-                    bytes: payload.len(),
-                },
-            },
+            daer_sniff::Sniffed::Domain { name, protocol } => {
+                let dns_corroborated =
+                    self.is_dns_corroborated(source, destination, &name, had_ambiguous_dns);
+                DomainOutcome::Named {
+                    domain: name,
+                    source: DomainSource::Sniff,
+                    detail: NamedDetail::Sniffed {
+                        protocol,
+                        bytes: payload.len(),
+                        dns_corroborated,
+                    },
+                }
+            }
             daer_sniff::Sniffed::None => DomainOutcome::Unnamed {
                 reason: UnnamedReason::NotSniffable,
             },
@@ -798,6 +926,70 @@ mod tests {
         assert_eq!(
             snooper.lookup(client_b, destination),
             SnoopLookup::Unique(Arc::from("b.example"))
+        );
+    }
+
+    #[test]
+    fn proxy_authority_preserves_literal_ip_for_uncorroborated_sniff_by_default() {
+        let cfg = config(
+            "[dns]\nbind = \"127.0.0.1\"\nupstream = [\"udp://1.1.1.1:53\"]\n\
+             [routing.sniff]\nenabled = true\ntimeout = \"30ms\"\n",
+        );
+        let plan = plan(&cfg, true).expect("valid");
+        assert!(!plan.override_destination());
+        let snooper = Arc::new(DnsSnooper::default());
+        let source = SocketAddr::from(([192, 168, 1, 1], 12345));
+        let shared_ip = SocketAddr::from(([154, 31, 153, 29], 443));
+        snooper.record(source.ip(), shared_ip.ip(), "node1.example", 60);
+        snooper.record(source.ip(), shared_ip.ip(), "node2.example", 60);
+        let resolver = DomainResolver::new(plan, None, Some(snooper));
+
+        // 1. Ambiguous DNS + sniffed candidate IN DNS set -> DNS-corroborated, dials domain.
+        let corroborated = resolver.resolve_datagram(
+            source,
+            shared_ip,
+            b"GET / HTTP/1.1\r\nHost: node1.example\r\n\r\n",
+        );
+        assert_eq!(
+            corroborated.proxy_authority(shared_ip, false),
+            "node1.example:443"
+        );
+
+        // 2. Ambiguous DNS + sniffed decoy NOT in DNS set -> uncorroborated, keeps literal IP.
+        let decoy = resolver.resolve_datagram(
+            source,
+            shared_ip,
+            b"GET / HTTP/1.1\r\nHost: decoy.example\r\n\r\n",
+        );
+        assert_eq!(decoy.domain(), Some("decoy.example"));
+        assert_eq!(decoy.proxy_authority(shared_ip, false), "154.31.153.29:443");
+        // Negative control: explicit override-destination = true opts into dialing the sniffed name.
+        assert_eq!(decoy.proxy_authority(shared_ip, true), "decoy.example:443");
+
+        // 3. Literal IP with no DNS mapping -> uncorroborated, keeps literal IP by default.
+        let literal_ip = SocketAddr::from(([45, 76, 47, 177], 443));
+        let literal = resolver.resolve_datagram(
+            source,
+            literal_ip,
+            b"GET / HTTP/1.1\r\nHost: apple.com\r\n\r\n",
+        );
+        assert_eq!(literal.domain(), Some("apple.com"));
+        assert_eq!(
+            literal.proxy_authority(literal_ip, false),
+            "45.76.47.177:443"
+        );
+        assert_eq!(literal.proxy_authority(literal_ip, true), "apple.com:443");
+    }
+
+    #[test]
+    fn override_destination_is_rejected_when_sniffing_is_disabled() {
+        let mut cfg = config("[routing.sniff]\nenabled = false\n");
+        cfg.routing.sniff.override_destination = Some(true);
+        let err = plan(&cfg, false).expect_err("must reject override-destination when disabled");
+        assert!(
+            err.to_string()
+                .contains("routing.sniff.override-destination"),
+            "{err}"
         );
     }
 }

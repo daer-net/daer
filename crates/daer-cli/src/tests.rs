@@ -82,11 +82,7 @@ fn the_reference_example_validates() {
     assert!(report.domain.sniff_enabled());
     assert!(report.domain.dns_service());
 
-    // ADR-0006/ADR-0007: a configuration whose group can select no node must *say so*, and
-    // the shipped example is exactly that shape — its nodes are commented out on purpose, so
-    // `daer route` reports an empty group instead of pretending. What this asserts is the
-    // diagnostic, not a silent success: the failure mode being guarded against is a default
-    // policy that selects nothing **without** anyone noticing.
+    // The starter blocks unmatched traffic while the example proxy pool is empty.
     let resolution = block_on(daer_control::load_resolved(&config)).expect("resolves");
     assert!(
         resolution
@@ -98,11 +94,16 @@ fn the_reference_example_validates() {
         resolution.warnings
     );
 
+    let routed = EXAMPLE_TOML.replace("default = \"block\"", "default = \"proxy\"");
+    let empty = dir.write_private("empty.toml", &routed);
+    let error = block_on(validate_config(&empty)).expect_err("a routed empty pool must fail");
+    assert!(format!("{error:#}").contains("no selectable candidates"));
+
     // And a node added to the pool must make the group selectable under the default policy,
     // which is the part that regressed (`min-moving-avg` selected nothing until a probe ran).
     let text = format!(
         "{}\n[[node]]\nname = \"example\"\ntype = \"socks5\"\nserver = \"127.0.0.1\"\nport = 1080\n",
-        std::fs::read_to_string(&config).expect("reads the rewritten example")
+        routed
     );
     let config_with_node = dir.write_private("with-node.toml", text.as_bytes());
     let resolved = block_on(daer_control::load_resolved(&config_with_node)).expect("resolves");
@@ -256,7 +257,7 @@ fn accepts_groups_with_filters_and_annotations() {
 name = "g"
 filters = [
     "name(keyword: HK) && !name(keyword: 'ExpireAt:')",
-    { match = "subtag(my_sub)", annotate = { add_latency = "-500ms" } },
+    { match = "sub(my_sub)", annotate = { add_latency = "-500ms" } },
 ]
 "#,
     );
@@ -560,17 +561,24 @@ default = "proxy"
 #[test]
 fn subscription_node_filtering_and_selection() {
     let dir = Scratch::new("sub-filter");
-    // Persist cache fixture with links from a real subscription
-    let persist_dir = dir.join("persist.d");
-    let cache = daer_outbound::subscription::Cache::new(persist_dir, "mysub");
-    let _ = cache.write(&[
-            "vless://df4af3d0-030e-4062-baa6-eb9dd45298ef@fkus1keria.itknowledgeblog.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=portal.citygrainla.com&pbk=9IKqS8KEelO5cwsRvHXcz2-15-npnsx6k38qcf-GS0E&sid=672f#US%20VIP%2001".to_owned(),
-            "vless://df4af3d0-030e-4062-baa6-eb9dd45298ef@fkjp1keria.itknowledgeblog.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.titech.ac.jp&pbk=VAqawSsDR9SnBoN8ucLfUXIZO3Ugkd27HN7TOqh1AXo&sid=f0#Japan%20VIP%2001".to_owned(),
-            "hysteria2://df4af3d0-030e-4062-baa6-eb9dd45298ef@151.242.183.252:20443?sni=apple.com#HK%2001".to_owned(),
-            "tuic://uuid:password@1.2.3.4:443#unsupported-node".to_owned(),
-        ]);
+    let cache = daer_outbound::subscription::Cache::new(dir.join("persist.d"), "mysub");
+    let reality = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@192.0.2.1:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=example.com&pbk=f26c_e2kFv8-39rQz10M_xU8vI3f9Qk2lW0mNoPqRsT&sid=ab01cd02";
+    cache
+        .write(&daer_outbound::subscription::Snapshot {
+            metadata: Default::default(),
+            format: daer_outbound::subscription::Format::Plain,
+            rejected: 0,
+            fetched_at: 1,
+            links: vec![
+                format!("{reality}#US%20VIP%2001"),
+                format!("{reality}&fp=chrome#Japan%20VIP%2001"),
+                "hysteria2://test@192.0.2.2:20443?sni=example.com#HK%2001".to_owned(),
+                "tuic://uuid:password@192.0.2.3:443#unsupported-node".to_owned(),
+            ],
+        })
+        .expect("snapshot");
 
-    let sub_url = "https://example.com/api/subscribe?token=test";
+    let sub_url = "http://127.0.0.1:1/sub";
     let config_toml = format!(
         r#"
 schema = 6
@@ -602,40 +610,23 @@ action = "fastest-jp"
     let config = dir.write_private("config.toml", config_toml.as_bytes());
 
     let resolved = block_on(daer_control::load_resolved(&config)).expect("resolves subscription");
-    assert_eq!(resolved.config.node.len(), 4);
+    assert_eq!(resolved.config.node.len(), 3);
 
     // Verify group mentions node (canonical `@<sub_name>:<slug>` IDs, ADR-0058).
-    let jp_node = resolved
-        .config
-        .node
-        .iter()
-        .find(|n| n.label() == "@mysub:japan-vip-01")
-        .expect("jp node");
-    let us_node = resolved
-        .config
-        .node
-        .iter()
-        .find(|n| n.label() == "@mysub:us-vip-01")
-        .expect("us node");
-    let hk_node = resolved
-        .config
-        .node
-        .iter()
-        .find(|n| n.label() == "@mysub:hk-01")
-        .expect("hk node");
-    let jp_group = &resolved.config.group[0];
-
-    assert!(daer_control::group_mentions_node(jp_group, jp_node));
-    assert!(!daer_control::group_mentions_node(jp_group, us_node));
-    assert!(!daer_control::group_mentions_node(jp_group, hk_node));
+    let candidates: Vec<_> = resolved
+        .candidate_indices("fastest-jp")
+        .map(|index| resolved.config.node[index].label())
+        .collect();
+    assert_eq!(candidates, ["@mysub:japan-vip-01"]);
 
     // Validate config should succeed (unsupported tuic from subscription produces a warning, not failure)
     let report = block_on(validate_config(&config)).expect("validates");
+    assert!(report.warnings.iter().any(|w| w.contains("1 rejected")));
     assert!(
         report
             .warnings
             .iter()
-            .any(|w| w.contains("cannot be selected") || w.contains("is not selectable"))
+            .any(|w| w.contains("(fp)") && w.contains("1 node"))
     );
 
     // Generates router and selects Japan node

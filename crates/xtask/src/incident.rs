@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const DIRECTORY: &str = "docs/dev/incidents";
+const DIRECTORY: &str = "docs/dev/postmortems";
 
 #[derive(Debug, Default)]
 struct Incident {

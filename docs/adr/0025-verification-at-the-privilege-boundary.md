@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-11-06
 - Refines: [ADR-0007](0007-verification.md)
-- Enforced by: [INV-PREFLIGHT-01](../dev/invariants.md)
+- Enforced by: [INV-PREFLIGHT-01](../dev/standards/registry.md)
 
 > Amended by [ADR-0042](0042-tcx-only-linux-6-6.md): kernel attachment is a TCX
 > `bpf_link`, not a `clsact` filter, and the minimum kernel is 6.6.

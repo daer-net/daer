@@ -92,7 +92,7 @@ Only client observations establish delivery.
 
 ### Verification
 
-The [isolated experiment](../dev/testing.md#udp-rejection-through-the-real-redirect)
+The [isolated experiment](../dev/guides/testing.md#udp-rejection-through-the-real-redirect)
 used Linux 6.18.44, the compiled TCX object, a private ingress and Google Chrome
 for Testing 161.0.8219.4. Each cell is the median of five fresh profiles in
 milliseconds from subresource request to first response byte over HTTP/1.1

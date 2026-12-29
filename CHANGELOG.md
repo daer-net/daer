@@ -725,7 +725,7 @@ certified for general traffic.
 - **Incident artifacts and post-bug enforcement.** Panic hook and `SIGUSR1` write a redacted
   bundle (`manifest.json`, `snapshot.json`, `events.jsonl`, `README.txt`) under
   `/var/lib/daer/incidents`; the JSON event stream is written to `/run/daer/events.jsonl`.
-  Incident records moved to `docs/dev/incidents/` and are validated by
+  Incident records moved to `docs/dev/postmortems/` and are validated by
   `cargo xtask incident --check` (signal, event codes, regression test references).
 
 - **Opt-in TCX attachment for the host TC hooks.** `DAER_TC_ATTACH=tcx` uses `bpf_link`
@@ -756,7 +756,7 @@ certified for general traffic.
   than the ten-second manual default.
 - **Transparent-ingress incident record and convergence checklist.** The private-namespace
   fix, reply-socket readiness, accept-loop liveness, and health-probe failures are documented
-  together in [`docs/dev/incidents/0001-transparent-ingress.md`](docs/dev/incidents/0001-transparent-ingress.md),
+  together in [`docs/dev/postmortems/0001-transparent-ingress.md`](docs/dev/postmortems/0001-transparent-ingress.md),
   with the falsifier for each and an eight-point checklist for future changes.
 
 ### Changed
@@ -1174,7 +1174,7 @@ protocol layer types and the generated kernel ABI all changed shape.
   `docs/dev/standards/testing.md`, deleted in favour of
   [ADR-0007](docs/adr/0007-verification.md); the workflow guidance told contributors
   to run `make ci`, and there is no `Makefile` — the gates live in `cargo xtask ci` — and named
-  `daer-outbound/tests/*` for suites that moved to `daer-proxy-protocols`. `docs/dev/build-and-run.md`
+  `daer-outbound/tests/*` for suites that moved to `daer-proxy-protocols`. `docs/dev/guides/build-and-run.md`
   named crates (`daer-daemon`, `daer-ctl`), a script (`scripts/run-in-netns.sh`) and a
   configuration path that have never existed in this tree; it now describes the tasks the
   repository actually has.

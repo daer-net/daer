@@ -66,6 +66,7 @@
 //! a `debug` line with a destination and a rule number, reproducible offline through
 //! [`decide::Router::verdict_for`].
 
+mod candidates;
 pub mod daemon;
 pub mod datapath;
 pub mod decide;
@@ -81,13 +82,13 @@ mod sniff;
 pub mod subscription;
 
 pub use daemon::{
-    BindError, Daemon, DatapathSettings, DatapathStatus, detect_wan_interface, listen_address,
-    resolve_interfaces,
+    BindError, BoundListeners, Daemon, DatapathSettings, DatapathStatus, detect_wan_interface,
+    listen_address, resolve_interfaces,
 };
 pub use datapath::{DEVICE, DatapathError, PEER};
 pub use decide::{
-    ElectionHealth, ElectionIdentity, Explanation, GroupIdentity, NodeIdentity, Router,
-    RouterOptions, Verdict,
+    CompiledRouting, ElectionHealth, ElectionIdentity, Explanation, GroupIdentity, NodeIdentity,
+    Router, RouterOptions, Verdict,
 };
 pub use domain::{
     DomainLookup, DomainOutcome, DomainPlan, DomainResolver, DomainSource, NamedDetail,
@@ -99,16 +100,11 @@ pub use health::{
     ProbeFailure, ProbeResult, ProbeTarget, Scheduler, has_measurable_nodes,
     policy_needs_measurement, spawn as spawn_health_scheduler,
 };
-pub use load::{
-    Resolved, group_mentions_node, load_resolved, load_resolved_with,
-    load_resolved_with_socket_config, warn_about_empty_groups,
-};
+pub use load::{Resolved, load_resolved, load_resolved_with, load_resolved_with_socket_config};
 pub use netns::{INGRESS_NETNS, IngressNamespace, PreparedIngress};
 pub use rule_provider::{
     ProviderSchedule, ProviderScheduleEntry, RefreshOutcome, RefreshedProvider,
     ResolvedRuleProvider, RuleProviderResolution, refresh_rule_provider, resolve_rule_providers,
     resolve_rule_providers_with,
 };
-pub use subscription::{
-    Resolution, cache_directory, resolve_subscriptions, resolve_subscriptions_with,
-};
+pub use subscription::{ResolvedSubscription, cache_directory, import_links};

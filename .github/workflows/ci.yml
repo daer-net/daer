@@ -56,6 +56,10 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify pinned netune sources and guard controls
+        run: |
+          python3 scripts/dev.py verify-graph
+          PYTHONPATH=scripts python3 tests/fixtures/dev_graph_test.py
       - name: Acceptance checker controls
         run: PYTHONPATH=scripts python3 tests/fixtures/acceptance_test.py
       - name: Format

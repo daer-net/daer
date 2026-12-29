@@ -46,8 +46,8 @@ use std::time::Duration;
 use daer_config::{Config, ElectionKind, OutboundKind, ProbeSettings};
 use daer_observe::DialFailure;
 use daer_outbound::{
-    Dialer, DialerId, DialerOptions, DirectDialer, ElectionRuntime, FilterSet, NodeDialer,
-    NodeGraph, NotifyOutcome, OutboundError, Property, Protocol, Security, UdpConnector, Upstream,
+    Dialer, DialerId, DialerOptions, DirectDialer, ElectionRuntime, NodeDialer, NodeGraph,
+    NotifyOutcome, OutboundError, Property, Protocol, Security, UdpConnector, Upstream,
 };
 use daer_primitives::net::{DatagramAdmission, MacAddr};
 
@@ -61,6 +61,7 @@ use daer_routing::{L4ProtoMask, ProcessName};
 
 use serde::Serialize;
 
+use crate::candidates::{CandidatePool, CandidatePools, GroupResource, ResourceMap};
 use crate::domain::{DomainOutcome, DomainPlan, DomainResolver, DomainSource};
 use crate::election::ElectionOverrides;
 use crate::generation::GenerationId;
@@ -205,6 +206,7 @@ pub enum FlowProtocol {
 pub enum RouteOutcome {
     Forward,
     RuleBlocked,
+    PendingProbe,
     NoNode,
     ProtocolDenied,
     UdpUnsupported,
@@ -247,6 +249,8 @@ pub struct Explanation {
     /// `None` for `direct` and `block`, which select no node. Present here because "which node
     /// and how is it protected" is part of the same answer as "which rule fired".
     pub selected: Option<NodeIdentity>,
+    /// Candidate count of the targeted election, when the outbound is an election.
+    pub election_candidates: Option<usize>,
 }
 
 impl Explanation {
@@ -478,19 +482,31 @@ pub struct Router {
     warnings: Vec<String>,
 }
 
-impl Router {
-    /// Compiles a configuration into a router.
+/// The routing rules validated, normalized, and lowered — independent of runtime
+/// dialers or any attached [`KernelObserver`].
+///
+/// Separating pure rule compilation from [`Router`] construction lets `daer run` compile the
+/// policy once, publish the kernel table during `datapath::attach`, and then construct `gen1`
+/// directly with the live [`KernelObserver`] attached — eliminating the historical
+/// `gen1 -> gen2` double build on startup (ADR-0066).
+#[derive(Debug)]
+pub struct CompiledRouting {
+    program: NormalizedProgram,
+    matches: Vec<MatchSet>,
+    fallback: Outbound,
+    warnings: Vec<String>,
+}
+
+impl CompiledRouting {
+    /// Validates and lowers `config`'s routing rules against `rule_providers`.
     ///
     /// # Errors
     ///
-    /// Returns [`RoutingError`] for an invalid rule, a fallback or rule target that
-    /// names an outbound that does not exist, or a group whose policy or filters do
-    /// not compile. Everything that can be rejected statically is rejected here, at
-    /// the configuration generation, not per flow.
-    pub fn new(
+    /// Returns [`RoutingError`] for a cycle in node detours, an invalid rule, or an unknown
+    /// rule/fallback outbound target.
+    pub fn compile(
         config: &Config,
-        generation: GenerationId,
-        options: &RouterOptions,
+        rule_providers: Option<&daer_routing::RuleProviderPool>,
     ) -> Result<Self, RoutingError> {
         // A detour is a DAG, not a runtime recursion. Validate it before anything lowers or
         // builds; a diagnostic that skips the graph check would disagree with the daemon about
@@ -507,49 +523,10 @@ impl Router {
             &[&SortFunctionsOptimizer, &DeduplicateParamsOptimizer],
         )?;
 
-        let dial_timeout = config
-            .dial_timeout
-            .as_std()
-            .filter(|timeout| !timeout.is_zero())
-            .unwrap_or(DEFAULT_DIAL_TIMEOUT);
-        let tcp_keepalive = config
-            .tcp_keepalive
-            .as_std()
-            .filter(|keepalive| !keepalive.is_zero());
-        // The mark daer's own dials carry. It is a process option because `SO_MARK` needs
-        // `CAP_NET_ADMIN`: an unprivileged run must not mark, and a privileged one must
-        // (see `RouterOptions::so_mark` for the loop it prevents).
-        let so_mark = options.effective_so_mark();
-        let dialer_options = {
-            let options =
-                DialerOptions::new(so_mark, dial_timeout).with_tcp_keepalive(tcp_keepalive);
-            // `tls.profile`: unknown names are a load-time error. A silently defaulted
-            // profile is a ClientHello the operator did not choose, and the handshake that fails
-            // because of it reports nothing that points at the profile.
-            let options = match &config.tls.profile {
-                Some(name) => options
-                    .with_tls_profile(name)
-                    .map_err(|error| RoutingError::new(error.to_string()))?,
-                None => options,
-            };
-            // `[tls] fragment`: unknown or reversed ranges are a load-time error, because
-            // an operator who asked for a shaped handshake must not silently get the default one.
-            let fragment = daer_outbound::fragment::Fragment::from_config(&config.tls)
-                .map_err(RoutingError::new)?;
-            options.with_fragment(fragment)
-        };
-        let (groups, elections) = build_resources_and_elections(config, &dialer_options)?;
-        let node_names: Vec<String> = config
-            .node
-            .iter()
-            .map(|node| Property::from_node(node).name)
-            .collect();
-        let node_catalog = node_catalog(config, &groups, &elections);
-
         let mut sink = RecordingSink::default();
         let mut fallback = None;
         {
-            let mut builder = match &options.rule_providers {
+            let mut builder = match rule_providers {
                 Some(providers) => RulesBuilder::with_providers(&mut sink, providers),
                 None => RulesBuilder::new(&mut sink),
             };
@@ -563,7 +540,11 @@ impl Router {
         }
         let fallback = fallback.ok_or_else(|| RoutingError::new("no routing fallback"))?;
         for warning in &sink.warnings {
-            daer_observe::warn!(daer_observe::EventCode::GenerationRuleWarning,%warning, "routing rule compiled with a warning");
+            daer_observe::warn!(
+                daer_observe::EventCode::GenerationRuleWarning,
+                %warning,
+                "routing rule compiled with a warning"
+            );
         }
 
         // Every rule target must resolve too, not just the fallback.
@@ -572,6 +553,88 @@ impl Router {
                 .map_err(|error| RoutingError::new(error.to_string()))?;
             Outbound::from_action(&rule.action)?;
         }
+
+        Ok(Self {
+            program,
+            matches: sink.matches,
+            fallback,
+            warnings: sink.warnings,
+        })
+    }
+
+    /// Compiles the kernel-side routing table for this lowered program.
+    #[must_use]
+    pub fn kernel_policy(&self) -> daer_routing::Policy {
+        compile_kernel_policy(&self.program, &self.matches, &self.fallback)
+    }
+}
+
+fn compile_kernel_policy(
+    program: &NormalizedProgram,
+    matches: &[MatchSet],
+    fallback: &Outbound,
+) -> daer_routing::Policy {
+    // The rule a match-set index came from: the lowering emits one set per predicate
+    // operand in rule order, so walking the rules and counting operands recovers it. The
+    // count is recomputed here rather than threaded through because the encoder needs it
+    // only on the failure path, where an extra walk costs nothing.
+    let boundaries = rule_boundaries(&program.rules);
+    daer_routing::kernel::compile(matches, fallback, move |index| {
+        boundaries
+            .iter()
+            .position(|boundary| index < *boundary)
+            .unwrap_or(boundaries.len())
+    })
+}
+
+impl Router {
+    /// Compiles a configuration into a router.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError`] for an invalid rule, a fallback or rule target that
+    /// names an outbound that does not exist, or a group whose policy or filters do
+    /// not compile. Everything that can be rejected statically is rejected here, at
+    /// the configuration generation, not per flow.
+    pub fn new(
+        config: &Config,
+        generation: GenerationId,
+        options: &RouterOptions,
+    ) -> Result<Self, RoutingError> {
+        let compiled = CompiledRouting::compile(config, options.rule_providers.as_deref())?;
+        Self::from_compiled(config, generation, compiled, options)
+    }
+
+    /// Builds a router from pre-compiled routing rules and runtime `options`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError`] when dialers, groups, elections, or domain acquisition
+    /// planning fail to compile.
+    pub fn from_compiled(
+        config: &Config,
+        generation: GenerationId,
+        compiled: CompiledRouting,
+        options: &RouterOptions,
+    ) -> Result<Self, RoutingError> {
+        let CompiledRouting {
+            program,
+            matches,
+            fallback,
+            mut warnings,
+        } = compiled;
+
+        let so_mark = options.effective_so_mark();
+        let dialer_options = dialer_options(config, so_mark)?;
+        let dial_timeout = dialer_options.timeout;
+        let tcp_keepalive = dialer_options.tcp_keepalive;
+        let (groups, elections) = build_resources_and_elections(config, &dialer_options)?;
+        let node_names: Vec<String> = config
+            .node
+            .iter()
+            .map(|node| Property::from_node(node).name)
+            .collect();
+        let node_catalog = node_catalog(config, &groups, &elections);
 
         let fake_ip = match &options.fake_ip {
             Some(pool) => Some(pool.clone()),
@@ -593,9 +656,8 @@ impl Router {
             .dns_snooper
             .clone()
             .or_else(|| Some(Arc::new(daer_dns::DnsSnooper::default())));
-        let domain_plan = DomainPlan::build(config, &sink.matches)
+        let domain_plan = DomainPlan::build(config, &matches)
             .map_err(|error| RoutingError::new(error.to_string()))?;
-        let mut warnings = sink.warnings.clone();
         warnings.extend(domain_plan.warnings().iter().cloned());
         for (election_name, route) in &elections {
             if let Some(default_node) = &route.default_node
@@ -608,29 +670,13 @@ impl Router {
             }
         }
         let domain = DomainResolver::new(domain_plan, fake_ip, dns_snooper);
-        let mut election_names: Vec<&String> = elections.keys().collect();
-        election_names.sort();
-        for name in election_names {
-            if let Some(route) = elections.get(name)
-                && route.runtime.is_empty()
-            {
-                warnings.push(format!(
-                    "election {name:?} has no candidates; flows routed to it will fail"
-                ));
-                daer_observe::warn!(daer_observe::EventCode::GenerationRuleWarning,
-                    warning = %format!("election {name:?} has no candidates; flows routed to it will fail"),
-                    "routing rule compiled with a warning"
-                );
-            }
-        }
-
         Ok(Self {
             generation,
             selection_revision: AtomicU64::new(0),
             generation_label: Arc::from(generation.to_string()),
             domain,
             program,
-            matches: sink.matches,
+            matches,
             fallback,
             direct: DirectDialer::new(so_mark, dial_timeout).with_tcp_keepalive(tcp_keepalive),
             datagram_direct: UdpConnector::new()
@@ -679,17 +725,7 @@ impl Router {
     /// and it is never a partial one. The caller publishes it and logs which tier it got.
     #[must_use]
     pub fn kernel_policy(&self) -> daer_routing::Policy {
-        // The rule a match-set index came from: the lowering emits one set per predicate
-        // operand in rule order, so walking the rules and counting operands recovers it. The
-        // count is recomputed here rather than threaded through because the encoder needs it
-        // only on the failure path, where an extra walk costs nothing.
-        let boundaries = rule_boundaries(&self.program.rules);
-        daer_routing::kernel::compile(&self.matches, &self.fallback, move |index| {
-            boundaries
-                .iter()
-                .position(|boundary| index < *boundary)
-                .unwrap_or(boundaries.len())
-        })
+        compile_kernel_policy(&self.program, &self.matches, &self.fallback)
     }
 
     /// The compiled match sets, for diagnostics and tests.
@@ -742,14 +778,8 @@ impl Router {
         self.log_domain(&flow.flow_id, flow.destination, &outcome);
         let verdict = self.verdict_for_flow(flow.source, flow.destination, outcome.domain());
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.dial_with_authority(
-            flow,
-            verdict,
-            outcome.domain(),
-            outcome.source(),
-            elapsed_us,
-        )
-        .await
+        self.dial_with_outcome(flow, verdict, Some(&outcome), elapsed_us)
+            .await
     }
 
     fn log_domain(
@@ -793,7 +823,16 @@ impl Router {
 
     /// Dials the outbound leg for a decided flow.
     pub async fn dial(&self, flow: &Accepted, verdict: Verdict) -> Result<Upstream, RelayError> {
-        self.dial_with_authority(flow, verdict, None, None, 0).await
+        self.dial_with_outcome(flow, verdict, None, 0).await
+    }
+
+    fn proxy_authority(&self, destination: SocketAddr, outcome: Option<&DomainOutcome>) -> String {
+        match outcome {
+            Some(outcome) => {
+                outcome.proxy_authority(destination, self.domain.plan().override_destination())
+            }
+            None => destination.to_string(),
+        }
     }
 
     /// Resolves the concrete `SocketAddr` for a `direct` outbound.
@@ -871,15 +910,16 @@ impl Router {
         Ok(SocketAddr::new(real_ip, destination.port()))
     }
 
-    /// Dials the outbound leg, overriding authority when unwrapping Fake-IP.
-    async fn dial_with_authority(
+    /// Dials the outbound leg, deriving proxy authority from domain provenance (ADR-0065).
+    async fn dial_with_outcome(
         &self,
         flow: &Accepted,
         verdict: Verdict,
-        domain_override: Option<&str>,
-        domain_source: Option<DomainSource>,
+        outcome: Option<&DomainOutcome>,
         elapsed_us: u64,
     ) -> Result<Upstream, RelayError> {
+        let domain_override = outcome.and_then(DomainOutcome::domain);
+        let domain_source = outcome.and_then(DomainOutcome::source);
         let outbound = &verdict.outbound;
         // One structured event per decision: the first thing anyone needs when
         // asking "why did *this* connection go there?".
@@ -941,11 +981,7 @@ impl Router {
             return Ok(established.stream);
         }
 
-        let authority = if let Some(domain) = domain_override {
-            format!("{domain}:{}", flow.destination.port())
-        } else {
-            flow.destination.to_string()
-        };
+        let authority = self.proxy_authority(flow.destination, outcome);
 
         let established = self
             .connect_through_election(flow.flow_id, flow.destination, &outbound.name, &authority)
@@ -1181,17 +1217,18 @@ impl Router {
             .resolve_datagram(facts.source, facts.destination, payload);
         self.log_domain(&facts.flow_id, facts.destination, &outcome);
         let verdict = self.verdict_for_datagram(facts, outcome.domain());
-        self.open_datagram_with_source(facts, &verdict, outcome.domain(), outcome.source())
+        self.open_datagram_with_outcome(facts, &verdict, Some(&outcome))
             .await
     }
 
-    async fn open_datagram_with_source(
+    async fn open_datagram_with_outcome(
         &self,
         facts: FlowFacts,
         verdict: &Verdict,
-        domain: Option<&str>,
-        domain_source: Option<DomainSource>,
+        outcome: Option<&DomainOutcome>,
     ) -> Result<DatagramAction, DatagramFailure> {
+        let domain = outcome.and_then(DomainOutcome::domain);
+        let domain_source = outcome.and_then(DomainOutcome::source);
         let outbound = &verdict.outbound;
         daer_observe::debug!(daer_observe::EventCode::FlowDatagramDecided,
             flow_id = %facts.flow_id,
@@ -1227,10 +1264,7 @@ impl Router {
             .map_err(DatagramFailure::Persistent)?;
         match selected.node.datagram_for(facts.destination) {
             DatagramAdmission::Forward(connector) => {
-                let target = match domain {
-                    Some(name) => format!("{name}:{}", facts.destination.port()),
-                    None => facts.destination.to_string(),
-                };
+                let target = self.proxy_authority(facts.destination, outcome);
                 Ok(DatagramAction::Session(DatagramLeg { target, connector }))
             }
             DatagramAdmission::Denied => Ok(self.drop_datagram(facts, DatagramDenial::Protocol)),
@@ -1458,26 +1492,37 @@ impl Router {
         let locked = self.elections.read().unwrap_or_else(|e| e.into_inner());
         let mut elections: Vec<String> = locked.keys().cloned().collect();
         elections.sort();
-        let (selected, outcome) = match verdict.outbound.kind {
-            OutboundKind::Block => (None, RouteOutcome::RuleBlocked),
-            OutboundKind::Direct => (None, RouteOutcome::Forward),
+        let (selected, election_candidates, outcome) = match verdict.outbound.kind {
+            OutboundKind::Block => (None, None, RouteOutcome::RuleBlocked),
+            OutboundKind::Direct => (None, None, RouteOutcome::Forward),
             OutboundKind::Election => {
                 let name = verdict.outbound.name.as_ref();
-                match locked
-                    .get(name)
-                    .and_then(|route| self.inspect_node(route, name))
-                {
-                    None => (None, RouteOutcome::NoNode),
-                    Some((identity, node)) => {
-                        let outcome = match transport {
-                            FlowProtocol::Tcp => RouteOutcome::Forward,
-                            FlowProtocol::Udp => match node.datagram_for(destination) {
-                                DatagramAdmission::Forward(_) => RouteOutcome::Forward,
-                                DatagramAdmission::Denied => RouteOutcome::ProtocolDenied,
-                                DatagramAdmission::Unsupported => RouteOutcome::UdpUnsupported,
-                            },
-                        };
-                        (Some(identity), outcome)
+                match locked.get(name) {
+                    None => (None, None, RouteOutcome::NoNode),
+                    Some(route) => {
+                        let candidates = Some(route.runtime.len());
+                        match self.inspect_node(route, name) {
+                            None if route.kind != ElectionKind::Manual
+                                && route.probe.mode == daer_config::ProbeMode::Url
+                                && route.runtime.has_unprobed() =>
+                            {
+                                (None, candidates, RouteOutcome::PendingProbe)
+                            }
+                            None => (None, candidates, RouteOutcome::NoNode),
+                            Some((identity, node)) => {
+                                let outcome = match transport {
+                                    FlowProtocol::Tcp => RouteOutcome::Forward,
+                                    FlowProtocol::Udp => match node.datagram_for(destination) {
+                                        DatagramAdmission::Forward(_) => RouteOutcome::Forward,
+                                        DatagramAdmission::Denied => RouteOutcome::ProtocolDenied,
+                                        DatagramAdmission::Unsupported => {
+                                            RouteOutcome::UdpUnsupported
+                                        }
+                                    },
+                                };
+                                (Some(identity), candidates, outcome)
+                            }
+                        }
                     }
                 }
             }
@@ -1496,6 +1541,7 @@ impl Router {
             elections,
             trace: self.trace_with_protocol(source, destination, domain, protocol),
             selected,
+            election_candidates,
         }
     }
 
@@ -1794,13 +1840,6 @@ pub struct ProbeRow {
 /// decision.
 fn literal_address(address: &str) -> Option<SocketAddr> {
     address.parse::<SocketAddr>().ok()
-}
-
-/// A resource pool: membership only, including pools no election consumes.
-#[derive(Debug, Clone)]
-struct GroupResource {
-    /// Node indices plus the filter annotation's latency offset.
-    members: Vec<(usize, daer_config::TimeSpan)>,
 }
 
 /// One election and the node dialers its result can name.
@@ -2123,10 +2162,38 @@ fn node_catalog(
     rows
 }
 
-/// A resource pool keyed by name.
-type ResourceMap = HashMap<String, GroupResource>;
 /// An election keyed by its routing-target name.
 type ElectionMap = HashMap<String, ElectionRoute>;
+
+pub(crate) fn dialer_options(
+    config: &Config,
+    so_mark: Option<u32>,
+) -> Result<DialerOptions, RoutingError> {
+    let dial_timeout = config
+        .dial_timeout
+        .as_std()
+        .filter(|timeout| !timeout.is_zero())
+        .unwrap_or(DEFAULT_DIAL_TIMEOUT);
+    let tcp_keepalive = config
+        .tcp_keepalive
+        .as_std()
+        .filter(|keepalive| !keepalive.is_zero());
+    let options = DialerOptions::new(so_mark, dial_timeout).with_tcp_keepalive(tcp_keepalive);
+    // `tls.profile`: unknown names are a load-time error. A silently defaulted
+    // profile is a ClientHello the operator did not choose, and the handshake that fails
+    // because of it reports nothing that points at the profile.
+    let options = match &config.tls.profile {
+        Some(name) => options
+            .with_tls_profile(name)
+            .map_err(|error| RoutingError::new(error.to_string()))?,
+        None => options,
+    };
+    // `[tls] fragment`: unknown or reversed ranges are a load-time error, because
+    // an operator who asked for a shaped handshake must not silently get the default one.
+    let fragment =
+        daer_outbound::fragment::Fragment::from_config(&config.tls).map_err(RoutingError::new)?;
+    Ok(options.with_fragment(fragment))
+}
 
 fn build_resources_and_elections(
     config: &Config,
@@ -2135,103 +2202,27 @@ fn build_resources_and_elections(
     let mut graph = NodeGraph::new(&config.node, dialer_options.clone())
         .map_err(|error| RoutingError::new(error.to_string()))?;
 
-    let mut node_by_name = HashMap::new();
-    for (index, node) in config.node.iter().enumerate() {
-        let property = Property::from_node(node);
-        if property.name.trim().is_empty() {
-            return Err(RoutingError::new(format!(
-                "node at index {index} has no name; an election cannot reference it"
-            )));
-        }
-        if node_by_name.insert(property.name.clone(), index).is_some() {
-            return Err(RoutingError::new(format!(
-                "duplicate node name {:?}",
-                property.name
-            )));
-        }
-    }
-
-    let mut groups = HashMap::new();
-    for group in &config.group {
-        let filters = FilterSet::compile(
-            &group
-                .filters
-                .iter()
-                .map(|filter| filter.functions.clone())
-                .collect::<Vec<_>>(),
-            &group
-                .filters
-                .iter()
-                .map(|filter| filter.annotate.clone())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| RoutingError::new(format!("group {:?}: {error}", group.name)))?;
-
-        let mut members = Vec::new();
-        for (index, node) in config.node.iter().enumerate() {
-            let property = Property::from_node(node);
-            let Some(annotation) = filters.matches(&property.name, &property.subscription_name)
-            else {
-                continue;
-            };
-            members.push((index, annotation.add_latency));
-        }
-        groups.insert(group.name.clone(), GroupResource { members });
-    }
-
-    let mut elections = HashMap::new();
+    let CandidatePools {
+        groups,
+        mut elections,
+    } = CandidatePools::compile(config)?;
+    let mut routes = HashMap::new();
     for election in &config.election {
-        let (members, input): (Vec<(usize, daer_config::TimeSpan)>, String) =
-            if let Some(group_name) = &election.group {
-                let Some(group) = groups.get(group_name) else {
-                    return Err(RoutingError::new(format!(
-                        "election {:?} names unknown group {group_name:?}",
-                        election.name
-                    )));
-                };
-                (group.members.clone(), format!("group:{group_name}"))
-            } else if let Some(node_name) = &election.node {
-                let Some(index) = node_by_name.get(node_name).copied() else {
-                    return Err(RoutingError::new(format!(
-                        "election {:?} names unknown node {node_name:?}",
-                        election.name
-                    )));
-                };
-                (
-                    vec![(index, daer_config::TimeSpan::ZERO)],
-                    format!("node:{node_name}"),
-                )
-            } else {
-                return Err(RoutingError::new(format!(
-                    "election {:?} has no group or node input",
-                    election.name
-                )));
-            };
-
+        let pool = elections
+            .remove(&election.name)
+            .ok_or_else(|| RoutingError::new("duplicate election name"))?;
+        let CandidatePool { members, input } = pool;
         let mut dialers = Vec::new();
         let mut nodes = Vec::new();
         for (index, offset) in members {
             let node = &config.node[index];
             let property = Property::from_node(node);
-            let node_dialer = match graph.build(index) {
-                Ok(dialer) => dialer,
-                Err(OutboundError::UnsupportedLink(message)) if election.group.is_some() => {
-                    daer_observe::warn!(daer_observe::EventCode::GenerationNodeUnselectable,
-                        node = %property.name,
-                        protocol = %property.protocol.as_str(),
-                        %message,
-                        "node protocol is not implemented by this build; the node is listed \
-                         but cannot be selected"
-                    );
-                    continue;
-                }
-                Err(error) => {
-                    return Err(RoutingError::new(format!(
-                        "election {:?}: node {:?}: {error}",
-                        election.name, property.name
-                    )));
-                }
-            };
+            let node_dialer = graph.build(index).map_err(|error| {
+                RoutingError::new(format!(
+                    "election {:?}: node {:?}: {error}",
+                    election.name, property.name
+                ))
+            })?;
             let id = DialerId(dialers.len() as u64);
             nodes.push(node_dialer);
             dialers.push(Dialer::new(id, property, offset));
@@ -2248,9 +2239,10 @@ fn build_resources_and_elections(
             election.kind.selection_policy(),
             election.effective_tolerance(),
             dialers,
+            probe.mode,
         )
         .with_passive_cooldown(failure_threshold, cooldown);
-        elections.insert(
+        routes.insert(
             election.name.clone(),
             ElectionRoute {
                 runtime,
@@ -2263,7 +2255,7 @@ fn build_resources_and_elections(
         );
     }
 
-    Ok((groups, elections))
+    Ok((groups, routes))
 }
 
 impl daer_relay::Decide for Router {

@@ -62,10 +62,9 @@ name = "proxy-pool"
 filters = ["sub(my-sub) && !name(keyword: 'Expire')"]
 ```
 
-A group has no `policy` and no `health-check`. It owns no routing target and no probe. A
-group whose filters match no node is still a valid resource pool; an election that consumes it
-is reported with a warning and elects no node, so `daer check` and the daemon agree that the
-configuration loads but the affected flows will fail.
+A group owns membership only. An unused empty group produces a warning.
+An empty election referenced by routing rejects the generation under
+[ADR-0062](0062-subscription-admission.md).
 
 ### 3. `[[election]]` is the only named routing target
 
@@ -82,10 +81,19 @@ url = "https://www.gstatic.com/generate_204"
 - The output is `Option<Node>`: at most one elected node.
 - `manual` requires a node input; a manual choice over a group is a **runtime** election
   override, not a configuration policy.
-- Probe settings belong to the election. `[global.probe]` supplies defaults; an election may
-  override `mode`, `url`, `method`, `udp-dns`, `interval`, `timeout`, and `tolerance`.
+- Probe settings belong to the election. An election may override the built-in
+  defaults for `mode`, `url`, `method`, `udp-dns`, `interval`, `timeout`, and `tolerance`.
 - `mode = "url"` establishes the proxy session and requests the URL **through the node**.
-  `mode = "server"` is a cheaper server-port liveness probe. The mode is explicit; a list's
+  Automatic selection starts empty on each generation. A 2xx response admits the
+  candidate immediately, even while slower probes remain pending. A failure removes
+  it until the next successful check. URL checks require a positive interval and use
+  the live dialer for hostnames. A runtime pin retains explicit precedence (ADR-0047).
+  An unavailable check origin can leave the pool without an eligible node. We accept
+  this cost because guessing at cold start can send flows to an invalid proxy.
+  Offline route inspection has no live measurements. An explicit nonempty
+  `udp-dns` list also requires a datagram response through that candidate
+  under [ADR-0064](0064-isolated-verification.md).
+- `mode = "server"` is a cheaper server-port liveness probe. The mode is explicit; a list's
   first entry no longer silently changes the probe's meaning.
 - Election names are unique, cannot shadow a built-in outbound, and cannot collide with a
   group name. Group and election are different namespaces by design; keeping the names

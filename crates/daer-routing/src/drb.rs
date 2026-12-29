@@ -125,13 +125,15 @@ pub mod domain_flags {
 
 /// A decoded DRB v2 rule set.
 ///
-/// The domain table is kept in its encoded form and interpreted in place: there is one
-/// allocation per section, no per-pattern `String`, and no intermediate node array.
+/// Both the IP index and the domain table are immutable, `Arc`-shared structures interpreted
+/// in place: decoding performs one allocation per section with no per-pattern `String`, and
+/// lowering a rule set into a generation shares both indices in `O(1)` (ADR-0032, ADR-0033,
+/// ADR-0067).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DrbSet {
     pub name: String,
-    pub v4_intervals: Vec<(u32, u32)>,
-    pub v6_intervals: Vec<(u128, u128)>,
+    /// The IP intervals, shared verbatim as an [`IpIndex`] with lazy CIDR decomposition.
+    ips: IpIndex,
     /// The domain rules, in the one flat table everything shares (ADR-0033).
     domains: DomainTable,
 }
@@ -186,15 +188,26 @@ impl DrbSet {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            v4_intervals: Vec::new(),
-            v6_intervals: Vec::new(),
+            ips: IpIndex::default(),
             domains: DomainTable::default(),
         }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.v4_intervals.is_empty() && self.v6_intervals.is_empty() && self.domains.is_empty()
+        self.ips.is_empty() && self.domains.is_empty()
+    }
+
+    /// The sorted, merged IPv4 closed intervals held by this rule set.
+    #[must_use]
+    pub fn v4_intervals(&self) -> &[(u32, u32)] {
+        self.ips.v4_intervals()
+    }
+
+    /// The sorted, merged IPv6 closed intervals held by this rule set.
+    #[must_use]
+    pub fn v6_intervals(&self) -> &[(u128, u128)] {
+        self.ips.v6_intervals()
     }
 
     /// How many domain keys the set holds (after coverage pruning).
@@ -217,8 +230,8 @@ impl DrbSet {
     #[must_use]
     pub fn from_rule_set(rules: &RuleSet) -> Self {
         let mut set = Self::new(rules.name());
-        set.v4_intervals = rules.v4_intervals().to_vec();
-        set.v6_intervals = rules.v6_intervals().to_vec();
+        set.ips =
+            IpIndex::from_intervals(rules.v4_intervals().to_vec(), rules.v6_intervals().to_vec());
         set.build_domain_table(rules.domains());
         set
     }
@@ -248,8 +261,9 @@ impl DrbSet {
 
         // 1. IPv4 intervals
         let v4_offset = DRB_HEADER_SIZE as u32;
-        let v4_count = self.v4_intervals.len() as u32;
-        for &(start, end) in &self.v4_intervals {
+        let v4 = self.v4_intervals();
+        let v4_count = v4.len() as u32;
+        for &(start, end) in v4 {
             payload.extend_from_slice(&start.to_le_bytes());
             payload.extend_from_slice(&end.to_le_bytes());
         }
@@ -257,8 +271,9 @@ impl DrbSet {
         // 2. IPv6 intervals (16-byte aligned)
         pad_to_16(&mut payload);
         let v6_offset = (DRB_HEADER_SIZE + payload.len()) as u32;
-        let v6_count = self.v6_intervals.len() as u32;
-        for &(start, end) in &self.v6_intervals {
+        let v6 = self.v6_intervals();
+        let v6_count = v6.len() as u32;
+        for &(start, end) in v6 {
             payload.extend_from_slice(&start.to_le_bytes());
             payload.extend_from_slice(&end.to_le_bytes());
         }
@@ -396,8 +411,7 @@ impl DrbSet {
 
         Ok(Self {
             name,
-            v4_intervals,
-            v6_intervals,
+            ips: IpIndex::from_intervals(v4_intervals, v6_intervals),
             domains,
         })
     }
@@ -407,11 +421,11 @@ impl DrbSet {
         let set = Self::decode(bytes)?;
         let checksum: [u8; 32] = bytes[64..96].try_into().unwrap();
         Ok(DrbSummary {
-            name: set.name,
+            name: set.name.clone(),
             version: DRB_VERSION,
             checksum: hex::encode(checksum),
-            v4_intervals: set.v4_intervals.len(),
-            v6_intervals: set.v6_intervals.len(),
+            v4_intervals: set.v4_intervals().len(),
+            v6_intervals: set.v6_intervals().len(),
             domain_patterns: set.domains.len(),
             file_size: bytes.len(),
         })
@@ -421,10 +435,10 @@ impl DrbSet {
     #[must_use]
     pub fn to_rule_set(&self) -> RuleSet {
         let mut rules = RuleSet::new(&self.name);
-        for &(start, end) in &self.v4_intervals {
+        for &(start, end) in self.v4_intervals() {
             rules.push_v4_range(start, end);
         }
-        for &(start, end) in &self.v6_intervals {
+        for &(start, end) in self.v6_intervals() {
             rules.push_v6_range(start, end);
         }
         for (value, scope) in self.domains.iter_rules() {
@@ -441,33 +455,17 @@ impl DrbSet {
     /// True when `addr` falls inside any interval in this set.
     #[must_use]
     pub fn contains_ip(&self, addr: IpAddr) -> bool {
-        match addr {
-            IpAddr::V4(v4) => self.contains_v4(u32::from(v4)),
-            IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped()
-                    && self.contains_v4(u32::from(mapped))
-                {
-                    return true;
-                }
-                self.contains_v6(u128::from(v6))
-            }
-        }
+        self.ips.contains(addr)
     }
 
     #[must_use]
     pub fn contains_v4(&self, target: u32) -> bool {
-        let index = self
-            .v4_intervals
-            .partition_point(|&(start, _)| start <= target);
-        index > 0 && target <= self.v4_intervals[index - 1].1
+        self.ips.contains_v4_raw(target)
     }
 
     #[must_use]
     pub fn contains_v6(&self, target: u128) -> bool {
-        let index = self
-            .v6_intervals
-            .partition_point(|&(start, _)| start <= target);
-        index > 0 && target <= self.v6_intervals[index - 1].1
+        self.ips.contains_v6_raw(target)
     }
 
     /// True when `domain` matches a rule in this set.
@@ -484,16 +482,13 @@ impl DrbSet {
         self.domains.matches(domain)
     }
 
-    /// Builds an [`IpIndex`], deriving the CIDR form kernel LPM needs on demand.
+    /// Returns a shared [`IpIndex`] over this rule set's intervals, or `None` when the set
+    /// carries no IP intervals.
+    ///
+    /// Cloning is an `O(1)` atomic increment; CIDR decomposition is deferred until kernel LPM
+    /// compilation or `daer route --why` asks for prefixes (ADR-0067).
     pub fn to_ip_index(&self) -> Option<IpIndex> {
-        if self.v4_intervals.is_empty() && self.v6_intervals.is_empty() {
-            None
-        } else {
-            Some(IpIndex::from_intervals(
-                self.v4_intervals.clone(),
-                self.v6_intervals.clone(),
-            ))
-        }
+        (!self.ips.is_empty()).then(|| self.ips.clone())
     }
 
     /// The domain table, for the evaluator to match names against directly.

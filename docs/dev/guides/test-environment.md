@@ -1,6 +1,6 @@
 # Test Environment Requirements
 
-This is the clean-host procedure referenced by the [Production Readiness](production-readiness.md)
+This is the clean-host procedure referenced by the [Production Readiness](../production-readiness.md)
 release gate.
 
 `daer` changes host networking and attaches to the host's TC hooks. A test host that still has

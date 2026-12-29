@@ -252,6 +252,24 @@ impl HttpChecker {
         self.measure(&client, &url.target, head).await
     }
 
+    /// An explicit UDP requirement must traverse the same candidate as the URL.
+    /// Both checks share the deadline. HTTP latency remains the ranking signal.
+    pub async fn check_candidate(
+        &self,
+        established: Established,
+        url: &CheckUrl,
+        node: &crate::NodeDialer,
+        dns: &[String],
+    ) -> Result<TimeSpan, CheckError> {
+        let http = self.check_through(established, url);
+        if dns.is_empty() {
+            return http.await;
+        }
+        let udp = UdpDnsChecker::new(self.timeout);
+        let (latency, ()) = tokio::try_join!(http, udp.check_through(node, dns))?;
+        Ok(latency)
+    }
+
     /// Requests `url` from `addr` and returns the time to the response head.
     pub async fn check(&self, url: &CheckUrl, addr: IpAddr) -> Result<TimeSpan, CheckError> {
         let mut target = url.target.clone();
@@ -279,7 +297,12 @@ impl HttpChecker {
                 }
             })?;
         let elapsed = started.elapsed();
-        drop(response);
+        if !response.head.status.is_success() {
+            return Err(CheckError::Request(format!(
+                "unexpected HTTP status {}",
+                response.head.status
+            )));
+        }
         Ok(TimeSpan::from_nanos(elapsed.as_nanos() as i64))
     }
 }
@@ -433,25 +456,60 @@ impl UdpDnsChecker {
     /// [`CheckError::Request`] when the transport fails or the peer answers
     /// something that cannot be a DNS response.
     pub async fn check(&self, addr: SocketAddr) -> Result<TimeSpan, CheckError> {
+        Self::exchange(&self.connector, addr, self.timeout).await
+    }
+
+    /// Reserve time for each alternative. Never retry via the direct connector.
+    pub async fn check_through(
+        &self,
+        node: &crate::NodeDialer,
+        dns: &[String],
+    ) -> Result<(), CheckError> {
+        let deadline = TokioInstant::now() + self.timeout;
+        let mut last = CheckError::Timeout;
+        for (i, entry) in dns.iter().enumerate() {
+            let addr = daer_config::ProbeSettings::dns_endpoint(entry)
+                .ok_or_else(|| CheckError::Request("invalid UDP DNS target".into()))?;
+            let daer_primitives::net::DatagramAdmission::Forward(connector) =
+                node.datagram_for(addr)
+            else {
+                last = CheckError::Request(format!("node cannot carry UDP to {addr}"));
+                continue;
+            };
+            let remaining = deadline.saturating_duration_since(TokioInstant::now());
+            let budget = remaining / u32::try_from(dns.len() - i).unwrap_or(u32::MAX);
+            match Self::exchange(connector.as_ref(), addr, budget).await {
+                Ok(_) => return Ok(()),
+                Err(error) => last = error,
+            }
+        }
+        Err(CheckError::Request(format!(
+            "through-node UDP DNS probe failed: {last}"
+        )))
+    }
+
+    async fn exchange(
+        connector: &dyn DatagramConnector,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<TimeSpan, CheckError> {
         let recorder = TraceCollector::disabled();
         let started = Instant::now();
-        let deadline = TokioInstant::now() + self.timeout;
+        let deadline = TokioInstant::now() + timeout;
 
-        let session = timeout_at(
-            deadline,
-            self.connector.connect(&addr.to_string(), &recorder),
-        )
-        .await
-        .map_err(|_| CheckError::Timeout)?
-        .map_err(|err| {
-            if err.is_timeout() {
-                CheckError::Timeout
-            } else {
-                CheckError::Request(err.to_string())
-            }
-        })?;
+        let session = timeout_at(deadline, connector.connect(&addr.to_string(), &recorder))
+            .await
+            .map_err(|_| CheckError::Timeout)?
+            .map_err(|err| {
+                if err.is_timeout() {
+                    CheckError::Timeout
+                } else {
+                    CheckError::Request(err.to_string())
+                }
+            })?;
 
-        let query = dns_probe_query();
+        let mut query = dns_probe_query();
+        query[..2].copy_from_slice(&fastrand::u16(..).to_be_bytes());
         timeout_at(deadline, session.datagrams.send(&query))
             .await
             .map_err(|_| CheckError::Timeout)?
@@ -469,7 +527,7 @@ impl UdpDnsChecker {
         let elapsed = started.elapsed();
         drop(session);
 
-        if !is_dns_response(&buffer[..received]) {
+        if !is_dns_response(&buffer[..received]) || buffer[..2] != query[..2] {
             return Err(CheckError::Request(format!(
                 "{addr} answered {} bytes that are not a DNS response",
                 received
@@ -570,6 +628,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_error_response_cannot_admit_a_broken_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let url = CheckUrl::parse(&format!("http://example.com:{}/", addr.port())).unwrap();
+        let checker = HttpChecker::new(HttpMethod::Get, Duration::from_secs(2));
+        assert!(
+            matches!(checker.check(&url, addr.ip()).await, Err(CheckError::Request(message)) if message.contains("502"))
+        );
+    }
+
+    #[tokio::test]
     async fn http_check_times_out() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let addr = listener.local_addr().expect("addr");
@@ -601,6 +680,56 @@ mod tests {
         let checker = UdpDnsChecker::new(Duration::from_secs(2));
         let latency = checker.check(addr).await.expect("checks");
         assert!(latency.as_nanos() > 0);
+    }
+
+    #[tokio::test]
+    async fn udp_admission_uses_the_proxy_and_rejects_an_unrelated_reply() {
+        // A direct probe cannot reach the test-net destination. The relay sees
+        // the exact destination and returns either the queried ID or a different ID.
+        for valid in [true, false] {
+            let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let node = crate::NodeDialer::from_link(
+                &format!("socks5://{}", control.local_addr().unwrap()),
+                crate::DialerOptions::new(None, Duration::from_secs(2)),
+            )
+            .unwrap();
+            let fixture = tokio::spawn(async move {
+                let (mut stream, _) = control.accept().await.unwrap();
+                let mut greeting = [0; 3];
+                stream.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 0]);
+                stream.write_all(&[5, 0]).await.unwrap();
+                let mut request = [0; 10];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[..4], &[5, 3, 0, 1]);
+                let mut bound = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+                bound[8..].copy_from_slice(&relay.local_addr().unwrap().port().to_be_bytes());
+                stream.write_all(&bound).await.unwrap();
+                let mut packet = [0; 512];
+                let (n, from) = relay.recv_from(&mut packet).await.unwrap();
+                assert_eq!(&packet[..10], &[0, 0, 0, 1, 192, 0, 2, 1, 0, 53]);
+                packet[12] |= 0x80;
+                if !valid {
+                    packet[10] ^= 1;
+                }
+                relay.send_to(&packet[..n], from).await.unwrap();
+            });
+            let result = UdpDnsChecker::new(Duration::from_secs(2))
+                .check_through(&node, &["192.0.2.1".into()])
+                .await;
+            tokio::time::timeout(Duration::from_secs(2), fixture)
+                .await
+                .unwrap()
+                .unwrap();
+            if valid {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(CheckError::Request(message)) if message.contains("not a DNS response"))
+                );
+            }
+        }
     }
 
     #[tokio::test]

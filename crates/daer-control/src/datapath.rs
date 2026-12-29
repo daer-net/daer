@@ -22,8 +22,8 @@
 //! # Why the policy routing is namespace-local
 //!
 //! `daer0peer` delivers a redirected packet with a **non-local** destination address. The
-//! guest namespace only hands such a packet to the `bpf_sk_assign`-ed socket when a rule
-//! sends it to a `local` route:
+//! private ingress namespace only hands such a packet to the `bpf_sk_assign`-ed socket when
+//! a rule sends it to a `local` route:
 //!
 //! ```text
 //! ip rule  add iif daer0peer table 2023
@@ -33,7 +33,9 @@
 //! and the same pair for IPv6. The rule is keyed by the ingress interface, not by
 //! `fwmark`: listener replies also carry the datapath's mark so the host recognises them as
 //! daer's own egress, and a mark-keyed rule in this namespace would route those replies back
-//! to `lo`. [`RouteTable`] installs and removes the state inside the namespace.
+//! to `lo`. [`crate::netns::PreparedIngress`] installs the policy routing and per-device
+//! sysctls together with the namespace and veth pair; when the namespace is torn down on
+//! shutdown, the kernel reclaims all of it atomically (ADR-0038, ADR-0066).
 //!
 //! # Why the link layer type decides the program
 //!
@@ -80,6 +82,9 @@ fn is_name_conflict(error: &DatapathError) -> bool {
         DatapathError::Command { message, .. } if message.contains("File exists")
     )
 }
+
+/// `ARPHRD_ETHER` from `<linux/if_arp.h>`.
+const ARPHRD_ETHER: u16 = 1;
 
 /// The ARPHRD type of an interface, which decides how many link-layer bytes precede the
 /// IP header.
@@ -161,12 +166,12 @@ impl LinkKind {
 /// Returns [`DatapathError::Device`] when the name cannot be expressed as an interface name,
 /// the socket cannot be opened, or the kernel reports no such device. The errno text is kept
 /// so an operator sees `No such device` rather than a bare failure.
-fn arphrd_type(interface: &str) -> Result<u32, DatapathError> {
+fn hwaddr(interface: &str) -> Result<(u16, [u8; 6]), DatapathError> {
     /// `struct ifreq` from `<net/if.h>`, sized by hand.
     ///
-    /// `libc` does not expose `ifreq` for Linux (`ifr_ifru` is a union it leaves out), and the
-    /// kernel only writes the two bytes this struct reads. `data` is the union's storage:
-    /// `ifr_hwaddr.sa_family` sits at offset 0 of it.
+    /// `libc` does not expose `ifreq` for Linux (`ifr_ifru` is a union it leaves out).
+    /// `data` is the union's storage: `ifr_hwaddr.sa_family` sits at bytes `0..2` and the
+    /// hardware address bytes sit at `2..8`.
     #[repr(C)]
     struct IfReq {
         name: [libc::c_char; libc::IFNAMSIZ],
@@ -218,10 +223,20 @@ fn arphrd_type(interface: &str) -> Result<u32, DatapathError> {
     }
     // `sa_family` is the hardware type for this request, in the host's byte order; the field
     // is 16 bits wide and the kernel never writes beyond it here.
-    Ok(u32::from(u16::from_ne_bytes([
-        request.data[0],
-        request.data[1],
-    ])))
+    let family = u16::from_ne_bytes([request.data[0], request.data[1]]);
+    let mac = [
+        request.data[2],
+        request.data[3],
+        request.data[4],
+        request.data[5],
+        request.data[6],
+        request.data[7],
+    ];
+    Ok((family, mac))
+}
+
+fn arphrd_type(interface: &str) -> Result<u32, DatapathError> {
+    Ok(u32::from(hwaddr(interface)?.0))
 }
 
 /// What went wrong while wiring the datapath.
@@ -257,201 +272,53 @@ impl std::fmt::Display for DatapathError {
 
 impl std::error::Error for DatapathError {}
 
-/// The policy-routing state the datapath needs, installed once and removed on drop.
-///
-/// Two families, each with one `iif daer0peer` rule and one `local default` route, installed
-/// in the private ingress namespace. The guard is deliberately not `Clone`: two owners would
-/// remove the rules while the other was still redirecting. It holds an [`Arc`] to the
-/// namespace so removal cannot run after the namespace has been deleted.
-///
-/// # Why removal is best effort
-///
-/// `Drop` cannot report, and a failure to remove is not worth aborting a shutdown for: the
-/// next namespace is fresh, so a stale rule cannot survive a clean restart. If the process
-/// dies without unwinding, the namespace is destroyed with it and the rules go with the
-/// namespace.
-#[derive(Debug)]
-pub struct RouteTable {
-    /// The families actually installed, so a partial failure removes only what it added.
-    installed: Vec<Family>,
-    /// The private ingress namespace whose table is owned. The guard keeps the namespace
-    /// alive until the routes have been removed on drop.
-    namespace: Arc<crate::netns::IngressNamespace>,
-}
-
-/// One address family's rule and route.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    V4,
-    V6,
-}
-
-impl Family {
-    /// The `ip` family selector, `-4` or `-6`.
-    const fn flag(self) -> &'static str {
-        match self {
-            Self::V4 => "-4",
-            Self::V6 => "-6",
-        }
-    }
-}
-
-/// The routing table number, as `ip` spells it.
-const TABLE_SPEC: &str = "2023";
-
-impl Family {
-    /// The full argument vector for `ip <flag> route add local default dev lo table 2023`.
-    ///
-    /// `dev lo` is required: the kernel rejects a `local` route with no output device, and
-    /// `lo` is correct because a `local` route terminates in the host stack.
-    const fn route(self) -> [&'static str; 9] {
-        [
-            "ip",
-            self.flag(),
-            "route",
-            "add",
-            "local",
-            "default",
-            "dev",
-            "lo",
-            "table",
-        ]
-    }
-
-    /// The same vector with the table number appended, since [`Self::route`] ends on the
-    /// `table` keyword for readability at the call site.
-    fn route_with_table(self) -> Vec<&'static str> {
-        let mut route = self.route().to_vec();
-        route.push(TABLE_SPEC);
-        route
-    }
-
-    /// The rule keyed by ingress interface rather than mark.
-    ///
-    /// Every packet arriving on `daer0peer` is a redirected one, and the mark would also
-    /// match daer's own listener replies: those replies are intentionally marked so the
-    /// host treats them as daer's egress, but in the ingress namespace a mark-keyed rule
-    /// would route them back to `lo` instead of out through the peer. The interface is the
-    /// property that distinguishes "came from the datapath" from "left the listener".
-    fn iif_rule(self) -> Vec<String> {
-        vec![
-            "ip".to_owned(),
-            self.flag().to_owned(),
-            "rule".to_owned(),
-            "add".to_owned(),
-            "iif".to_owned(),
-            PEER.to_owned(),
-            "table".to_owned(),
-            TABLE_SPEC.to_owned(),
-        ]
-    }
-
-    /// The deletion form of [`Self::iif_rule`].
-    fn iif_rule_del(self) -> Vec<String> {
-        let mut rule = self.iif_rule();
-        rule[3] = "del".to_owned();
-        rule
-    }
-
-    /// The deletion form of [`Self::route`].
-    fn route_del(self) -> Vec<&'static str> {
-        let mut route = self.route().to_vec();
-        route[3] = "del";
-        route.push(TABLE_SPEC);
-        route
-    }
-}
-
-impl RouteTable {
-    /// Installs `fwmark -> table 2023 -> local default` for IPv4 and IPv6.
-    ///
-    /// Idempotent: whatever a previous run left behind is deleted first, so a restart after
-    /// a crash does not fail on "File exists".
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DatapathError::Command`] naming the failing `ip` invocation. A family that
-    /// fails removes the families that already succeeded before returning.
-    pub fn install(namespace: &Arc<crate::netns::IngressNamespace>) -> Result<Self, DatapathError> {
-        let mut installed = Vec::with_capacity(2);
-        for family in [Family::V4, Family::V6] {
-            if let Err(error) = install_family(namespace, family) {
-                if family == Family::V6 {
-                    // IPv6 is optional. An IPv4-only kernel has no `ip6tables` rules and no
-                    // IPv6 table; failing the whole datapath for it would make the IPv4
-                    // proxy unusable. The absence is logged, and IPv6 redirected traffic
-                    // cannot be delivered without it.
-                    daer_observe::warn!(daer_observe::EventCode::DatapathIpv6Unavailable, component = "policy_rule", %error, "IPv6 policy routing is unavailable; IPv4 continues");
-                    continue;
-                }
-                // Roll back what was installed: a half-configured table would send one
-                // family's redirected traffic into the forward path.
-                let guard = Self {
-                    installed,
-                    namespace: Arc::clone(namespace),
-                };
-                drop(guard);
-                return Err(error);
-            }
-            installed.push(family);
-        }
-        Ok(Self {
-            installed,
-            namespace: Arc::clone(namespace),
-        })
-    }
-
-    fn remove(&self) -> Result<(), DatapathError> {
-        for family in &self.installed {
-            // A missing rule or route is the state being asked for, so a failure here is
-            // not an error worth surfacing.
-            let _ = run_ip_in(Some(self.namespace.name()), &family.iif_rule_del());
-            let _ = run_ip_in(Some(self.namespace.name()), &family.route_del());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for RouteTable {
-    fn drop(&mut self) {
-        if let Err(error) = self.remove() {
-            daer_observe::warn!(daer_observe::EventCode::DatapathCleanupFailed,%error, "could not remove the datapath policy routing");
-        }
-    }
-}
-
-/// Installs one family's rule and route, replacing whatever was there.
-fn install_family(
-    namespace: &Arc<crate::netns::IngressNamespace>,
-    family: Family,
+/// Runs an `ip -batch -` script in `namespace` (or the host namespace when `None`).
+pub(crate) fn run_ip_batch_in(
+    namespace: Option<&str>,
+    family: Option<&str>,
+    force: bool,
+    script: &str,
 ) -> Result<(), DatapathError> {
-    let name = Some(namespace.name());
-    // Delete first so both commands are idempotent: `ip rule add` tolerates a duplicate
-    // (it creates a second identical rule), while `ip route add` fails with EEXIST.
-    let _ = run_ip_in(name, &family.iif_rule_del());
-    let _ = run_ip_in(name, &family.route_del());
-    run_ip_in(name, &family.iif_rule())?;
-    run_ip_in(name, &family.route_with_table())?;
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let mut command = Command::new("ip");
+    if let Some(namespace) = namespace {
+        command.args(["-n", namespace]);
+    }
+    if let Some(family) = family {
+        command.arg(family);
+    }
+    if force {
+        command.arg("-force");
+    }
+    command.args(["-batch", "-"]);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| DatapathError::Missing("ip".to_owned()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(script.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|_| DatapathError::Missing("ip".to_owned()))?;
+    if !output.status.success() {
+        return Err(DatapathError::Command {
+            command: format!("ip -batch - ({})", script.trim().replace('\n', "; ")),
+            message: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
     Ok(())
 }
 
 fn run<S: AsRef<std::ffi::OsStr>>(line: &[S]) -> Result<String, DatapathError> {
-    run_ip_in(None, line)
-}
-
-/// Runs an `ip` command in `namespace`, or in the current namespace when it is `None`.
-fn run_ip_in<S: AsRef<std::ffi::OsStr>>(
-    namespace: Option<&str>,
-    line: &[S],
-) -> Result<String, DatapathError> {
     let Some((program, arguments)) = line.split_first() else {
         return Err(DatapathError::Missing(String::new()));
     };
-    let mut command = Command::new(program);
-    if let Some(namespace) = namespace {
-        command.args(["-n", namespace]);
-    }
-    let output = command
+    let output = Command::new(program)
         .args(arguments)
         .output()
         .map_err(|_| DatapathError::Missing(program.as_ref().to_string_lossy().into_owned()))?;
@@ -471,29 +338,118 @@ fn run_ip_in<S: AsRef<std::ffi::OsStr>>(
 
 /// True when `interface` exists in the current network namespace.
 ///
-/// `/sys/class/net` is not namespace-aware on every kernel: a process that entered a netns
-/// can still see the host's devices there, which would make a check resolve a host link from
-/// the wrong namespace. `ip link show` resolves the interface through the current netns, so
-/// the answer matches the commands that follow.
+/// Resolved directly via `if_nametoindex(3)` (`SIOCGIFINDEX` in the calling netns), avoiding
+/// both `/sys/class/net` namespace confusion and subprocess overhead.
 #[must_use]
 pub fn interface_exists(interface: &str) -> bool {
-    Command::new("ip")
-        .args(["link", "show", "dev", interface])
-        .output()
-        .is_ok_and(|output| output.status.success())
+    ifindex(interface).is_ok()
 }
 
 /// Deletes `interface` if it currently exists in the host namespace.
 ///
-/// Safe only when the caller holds the single-instance [`crate::netns::DaemonLock`], which
-/// guarantees no other `daer` process owns the device.
+/// Issues a direct 32-byte `RTM_DELLINK` netlink request by ifindex so shutdown performs
+/// zero subprocess spawns (ADR-0066). Safe only when the caller holds the single-instance
+/// [`crate::netns::DaemonLock`], which guarantees no other `daer` process owns the device.
 pub(crate) fn delete_device_if_exists(interface: &str) {
-    if interface_exists(interface) {
-        let _ = run(&["ip", "link", "del", interface]);
+    let Ok(idx) = ifindex(interface) else {
+        return;
+    };
+    if delete_link_by_index(idx).is_err() {
+        let _ = run(&["ip", "link", "del", "dev", interface]);
     }
 }
 
-/// Creates the veth pair with the peer already inside the private ingress namespace.
+/// Removes a network interface in the calling network namespace via `RTM_DELLINK`.
+fn delete_link_by_index(index: u32) -> std::io::Result<()> {
+    use std::io;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    #[repr(C)]
+    struct DelLinkRequest {
+        header: libc::nlmsghdr,
+        info: libc::ifinfomsg,
+    }
+
+    // SAFETY: `socket(2)` takes integer constants and returns a fresh fd or -1.
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `raw_fd` is non-negative and exclusively owned here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    // SAFETY: All-zero bit pattern is valid for plain C POD structs `nlmsghdr`/`ifinfomsg`/`sockaddr_nl`.
+    let mut request: DelLinkRequest = unsafe { std::mem::zeroed() };
+    request.header.nlmsg_len = std::mem::size_of::<DelLinkRequest>() as u32;
+    request.header.nlmsg_type = libc::RTM_DELLINK;
+    request.header.nlmsg_flags = (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16;
+    request.header.nlmsg_seq = 1;
+    request.info.ifi_family = libc::AF_UNSPEC as u8;
+    request.info.ifi_index = i32::try_from(index)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ifindex overflows i32"))?;
+
+    // SAFETY: All-zero bit pattern is valid for plain C POD struct `sockaddr_nl`.
+    let mut kernel_addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    kernel_addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+
+    // SAFETY: `request` and `kernel_addr` are valid, aligned, and live for the duration of `sendto`.
+    let sent = unsafe {
+        libc::sendto(
+            fd.as_raw_fd(),
+            (&raw const request).cast(),
+            std::mem::size_of::<DelLinkRequest>(),
+            0,
+            (&raw const kernel_addr).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut ack = [0u8; 256];
+    // SAFETY: `ack` is writable for `ack.len()` bytes.
+    let received = unsafe { libc::recv(fd.as_raw_fd(), ack.as_mut_ptr().cast(), ack.len(), 0) };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let received = received as usize;
+    let hdr_len = std::mem::size_of::<libc::nlmsghdr>();
+    if received < hdr_len + std::mem::size_of::<i32>() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "short netlink ACK for RTM_DELLINK",
+        ));
+    }
+    // SAFETY: `received >= sizeof(nlmsghdr) + sizeof(i32)`; reading unaligned fields avoids
+    // alignment assumptions on the stack buffer.
+    let nlmsg_type = u16::from_ne_bytes([ack[4], ack[5]]);
+    if nlmsg_type != libc::NLMSG_ERROR as u16 {
+        return Err(io::Error::other(format!(
+            "unexpected netlink response type {nlmsg_type} for RTM_DELLINK"
+        )));
+    }
+    let code = i32::from_ne_bytes([
+        ack[hdr_len],
+        ack[hdr_len + 1],
+        ack[hdr_len + 2],
+        ack[hdr_len + 3],
+    ]);
+    if code == 0 || code == -libc::ENODEV {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(-code))
+    }
+}
+
+/// Creates the veth pair with the peer already inside the private ingress namespace and
+/// brings the host end up in a single batched `ip` invocation.
 ///
 /// The namespace is created first, and the peer is placed in it in the same netlink
 /// operation that creates the host end. That atomicity is the ownership boundary: there is
@@ -512,13 +468,15 @@ pub(crate) fn delete_device_if_exists(interface: &str) {
 /// netlink fallback because a partial implementation of "create a veth pair" is a much
 /// larger surface than one `ip` invocation.
 pub fn create_device_pair(namespace: &str) -> Result<(), DatapathError> {
+    let script = format!(
+        "link add {DEVICE} type veth peer name {PEER} netns {namespace}\n\
+         link set {DEVICE} up\n"
+    );
     let deadline = Instant::now() + PAIR_RELEASE_TIMEOUT;
     let mut cleaned_stale = false;
     loop {
-        match run(&[
-            "ip", "link", "add", DEVICE, "type", "veth", "peer", "name", PEER, "netns", namespace,
-        ]) {
-            Ok(_) => return Ok(()),
+        match run_ip_batch_in(None, None, false, &script) {
+            Ok(()) => return Ok(()),
             Err(error) => {
                 // Only an occupied name is retryable. A missing `ip`, a missing namespace or
                 // a permission failure is the real answer and must not be hidden behind the
@@ -576,61 +534,44 @@ pub fn add_ipv6_link_local(interface: &str) -> Result<(), DatapathError> {
 
 /// The MAC address of a link in the current network namespace.
 ///
+/// Read directly through `SIOCGIFHWADDR` so no subprocess is spawned and the lookup is
+/// always scoped to the calling thread's network namespace.
+///
 /// # Errors
 ///
 /// Returns [`DatapathError::Device`] when the link does not exist, cannot be queried, or
-/// does not report a six-octet Ethernet address.
+/// is not an Ethernet device.
 pub fn link_mac(interface: &str) -> Result<[u8; 6], DatapathError> {
-    let line = link_line(interface)?;
-    let mac = line
-        .split("link/ether ")
-        .nth(1)
-        .and_then(|rest| rest.split_whitespace().next())
-        .ok_or_else(|| {
-            DatapathError::Device(format!(
-                "`ip link show {interface}` has no MAC address: {line}"
-            ))
-        })?;
-    let parts: Vec<&str> = mac.split(':').collect();
-    if parts.len() != 6 {
+    let (family, mac) = hwaddr(interface)?;
+    if family != ARPHRD_ETHER {
         return Err(DatapathError::Device(format!(
-            "{interface} is not an Ethernet address: {mac}"
+            "{interface} is not an Ethernet link (ARPHRD {family})"
         )));
     }
-    let mut octets = [0u8; 6];
-    for (index, part) in parts.iter().enumerate() {
-        octets[index] = u8::from_str_radix(part, 16).map_err(|_| {
-            DatapathError::Device(format!("{interface} is not an Ethernet address: {mac}"))
-        })?;
-    }
-    Ok(octets)
+    Ok(mac)
 }
 
 /// The ifindex of a link in the current network namespace.
 ///
+/// Resolved directly through `if_nametoindex(3)` in the calling thread's network namespace.
+///
 /// # Errors
 ///
-/// Returns [`DatapathError`] when the link does not exist or its ifindex is not a number.
+/// Returns [`DatapathError::Device`] when the name is invalid or the link does not exist.
 pub fn ifindex(interface: &str) -> Result<u32, DatapathError> {
-    let line = link_line(interface)?;
-    line.split(':')
-        .next()
-        .and_then(|index| index.trim().parse().ok())
-        .ok_or_else(|| {
-            DatapathError::Device(format!("`ip link show {interface}` has no ifindex: {line}"))
-        })
-}
-
-/// One `ip -o link show dev <interface>` line, resolved in the current netns.
-///
-/// One command rather than two: the peer is moved between namespaces, and a second lookup
-/// after a move would resolve a different netns's device. The caller queries while the
-/// link is still where it intends to use it.
-fn link_line(interface: &str) -> Result<String, DatapathError> {
-    let output = run(&["ip", "-o", "link", "show", "dev", interface])?;
-    output.lines().next().map(str::to_owned).ok_or_else(|| {
-        DatapathError::Device(format!("`ip link show {interface}` returned no link"))
-    })
+    let Ok(name) = std::ffi::CString::new(interface) else {
+        return Err(DatapathError::Device(format!(
+            "{interface:?} is not a valid interface name"
+        )));
+    };
+    // SAFETY: `name` is a valid NUL-terminated C string for the duration of the call.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(DatapathError::Device(format!(
+            "interface {interface} does not exist in the current network namespace"
+        )));
+    }
+    Ok(index)
 }
 
 /// Loads the object, attaches every program, and returns the handle.
@@ -711,8 +652,8 @@ pub fn attach(
     }
 
     // The local device pair is split across two namespaces. `daer0` is the return path for
-    // listener replies and stays in the host namespace; `daer0peer` and its ingress program
-    // live in the private ingress namespace, where redirected packets are assigned.
+    // listener replies and stays in the host namespace; `daer0peer`, its ingress policy table
+    // (`table 2023`), and per-device sysctls were already configured by `PreparedIngress::prepare`.
     attach_tc(
         &mut ebpf,
         program::DEVICE_INGRESS,
@@ -720,12 +661,6 @@ pub fn attach(
         TcAttachType::Ingress,
     )
     .map_err(DatapathError::Object)?;
-    // A redirected packet arrives on `daer0peer` with a non-local source *and*
-    // destination, so reverse-path filtering would drop it before `bpf_sk_assign` could
-    // matter. The peer's knobs and the `fwmark` table are namespace-scoped state owned by
-    // the returned guards.
-    let sysctls = Sysctl::apply(&ingress.namespace)?;
-    let routes = RouteTable::install(&ingress.namespace)?;
 
     republish_policy(&mut ebpf, param.datapath_generation, policy)?;
     // Without this the datapath decides "proxy" and then has nowhere to send the packet:
@@ -736,8 +671,8 @@ pub fn attach(
 
     // The peer hook is attached last on purpose. A failure after this point must not leave
     // the object's host hooks alive without the peer hook; dropping `ebpf` closes every
-    // TCX link, and dropping the namespace removes the pair.
-    let peer_link = ingress
+    // fd-owned TCX link directly in the kernel, and dropping the namespace removes the pair.
+    let _peer_link = ingress
         .namespace
         .with(|| {
             attach_tc(
@@ -757,18 +692,16 @@ pub fn attach(
 
     Ok(Attached {
         ebpf: std::sync::Arc::new(crate::decide::HandoffObserver::new(ebpf)),
-        peer_link: Some(peer_link),
-        _routes: routes,
-        _sysctls: sysctls,
-        namespace: Arc::clone(&ingress.namespace),
+        _namespace: Arc::clone(&ingress.namespace),
     })
 }
 
 /// Everything an attached datapath holds open.
 ///
-/// One value rather than three returns, because the three must have the same lifetime: a
-/// dropped [`RouteTable`] with a live eBPF program leaves the kernel redirecting packets
-/// into a table that no longer sends them local.
+/// All TCX and cgroup links are fd-owned `bpf_link`s inside `ebpf` (ADR-0042): dropping
+/// `Attached` closes every link fd directly in the kernel without spawning a `setns` thread
+/// or subprocess. `_namespace` is declared after `ebpf` so the links detach before the
+/// private ingress namespace can drop (ADR-0066).
 #[derive(Debug)]
 pub struct Attached {
     /// The loaded object and the flow-fact observer over it.
@@ -777,58 +710,8 @@ pub struct Attached {
     /// `routing_handoff_map` out of this object, and republishing the policy on reload writes
     /// into it.
     ebpf: Arc<crate::decide::HandoffObserver>,
-    /// The peer ingress link, detached explicitly inside the namespace before the object
-    /// drops. The link is fd-owned, so process death detaches it even without this path.
-    peer_link: Option<aya::programs::tc::SchedClassifierLinkId>,
-    /// The `iif daer0peer` policy routing and local route.
-    _routes: RouteTable,
-    /// The host and ingress sysctls.
-    _sysctls: Sysctl,
-    /// The namespace that owns the peer link and policy. Held past every guard that uses it.
-    namespace: Arc<crate::netns::IngressNamespace>,
-}
-
-impl Drop for Attached {
-    fn drop(&mut self) {
-        let Some(link) = self.peer_link.take() else {
-            return;
-        };
-        let namespace = Arc::clone(&self.namespace);
-        let result = namespace.with(move || {
-            self.ebpf
-                .with_ebpf(|ebpf| {
-                    let Some(program) = ebpf.program_mut(daer_ebpf::names::program::PEER_INGRESS)
-                    else {
-                        return Err(
-                            "the peer ingress program is no longer in the object".to_owned()
-                        );
-                    };
-                    let classifier: &mut aya::programs::tc::SchedClassifier =
-                        program.try_into().map_err(|error| {
-                            format!("the peer ingress program is not a tc classifier: {error}")
-                        })?;
-                    classifier
-                        .detach(link)
-                        .map_err(|error| format!("cannot detach the peer ingress link: {error}"))
-                })
-                .map_err(|error| format!("cannot access the datapath object: {error}"))?
-        });
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                daer_observe::warn!(daer_observe::EventCode::DatapathPeerDetachFailed,
-                    %error,
-                    "could not detach the peer ingress link inside the namespace"
-                );
-            }
-            Err(error) => {
-                daer_observe::warn!(daer_observe::EventCode::DatapathPeerDetachFailed,
-                    %error,
-                    "could not enter the ingress namespace to detach the peer link"
-                );
-            }
-        }
-    }
+    /// Keeps the private ingress namespace alive past `ebpf`.
+    _namespace: Arc<crate::netns::IngressNamespace>,
 }
 
 impl Attached {
@@ -889,22 +772,6 @@ impl Attached {
     }
 }
 
-/// The per-interface sysctls the datapath needs, restored on drop.
-#[derive(Debug)]
-struct Sysctl {
-    /// `(path, previous contents, namespace)` for every value written. `path` is relative
-    /// to `/proc/sys/net`; the namespace field says which `/proc/sys/net` it belongs to.
-    written: Vec<(String, Option<String>, Scope)>,
-    /// The private ingress namespace. The guard keeps it alive until restoration.
-    namespace: Arc<crate::netns::IngressNamespace>,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Scope {
-    Host,
-    Ingress,
-}
-
 /// Host-global settings the datapath needs but does not own.
 ///
 /// These used to be written and restored by the daemon. A global forwarding policy is not
@@ -950,115 +817,39 @@ fn check_sysctl(path: &str, expected: &str) -> Result<(), DatapathError> {
     Ok(())
 }
 
-impl Sysctl {
-    /// Disables reverse-path filtering on the peer and enables forwarding.
-    ///
-    /// `net.ipv4.conf.daer0peer.rp_filter = 0` is what lets a packet with a non-local
-    /// source address be delivered locally; without it the redirect is dropped by the
-    /// stack with an `rp_filter` counter and no other trace.
-    ///
-    /// The peer and the `all` knobs live in the private ingress namespace. `daer0` stays in
-    /// the host namespace, so its knobs are written there. This split is deliberate: the
-    /// namespace boundary is the reason a host-generated packet can be assigned to a
-    /// listener in the first place, and writing the peer's knobs in the host namespace
-    /// would configure a device that is no longer there.
-    fn apply(namespace: &Arc<crate::netns::IngressNamespace>) -> Result<Self, DatapathError> {
-        let mut guard = Self {
-            written: Vec::new(),
-            namespace: Arc::clone(namespace),
-        };
-        for (scope, path, value) in [
-            // Host-global forwarding and martian settings are prerequisites, checked before
-            // this guard runs (`check_host_sysctls`); they are not written here. What remains
-            // in the host namespace is owned by `daer0`: the device disappears with the pair,
-            // taking these per-device knobs with it.
-            (Scope::Host, "net/ipv4/conf/daer0/rp_filter", "0"),
-            (Scope::Host, "net/ipv4/conf/daer0/accept_local", "1"),
-            (Scope::Host, "net/ipv4/conf/daer0/arp_filter", "0"),
-            (Scope::Host, "net/ipv4/conf/daer0/forwarding", "1"),
-            (Scope::Host, "net/ipv6/conf/daer0/disable_ipv6", "0"),
-            (Scope::Host, "net/ipv6/conf/daer0/forwarding", "1"),
-            // Ingress: a redirected packet arrives with a non-local source and destination.
-            // `accept_local` is what lets the host-generated source survive the martian
-            // check; `rp_filter` would drop the packet before `bpf_sk_assign` runs.
-            (Scope::Ingress, "net/ipv4/conf/all/rp_filter", "0"),
-            (Scope::Ingress, "net/ipv4/conf/all/arp_filter", "0"),
-            (Scope::Ingress, "net/ipv4/conf/daer0peer/rp_filter", "0"),
-            (Scope::Ingress, "net/ipv4/conf/daer0peer/accept_local", "1"),
-            (Scope::Ingress, "net/ipv4/conf/daer0peer/arp_filter", "0"),
-            (Scope::Ingress, "net/ipv4/conf/daer0peer/forwarding", "1"),
-            (Scope::Ingress, "net/ipv6/conf/daer0peer/disable_ipv6", "0"),
-            (Scope::Ingress, "net/ipv6/conf/daer0peer/forwarding", "1"),
-        ] {
+/// Applies host-side per-device (`daer0`) sysctls.
+///
+/// Host-global forwarding and martian settings are prerequisites checked by
+/// [`check_host_sysctls`]; none are modified here. Because every knob written below belongs
+/// to `daer0` — destroyed on shutdown — no drop-time restoration is needed (ADR-0066).
+pub(crate) fn apply_host_device_sysctls() -> Result<(), DatapathError> {
+    const HOST_KNOBS: &[(&str, &str)] = &[
+        ("net/ipv4/conf/daer0/rp_filter", "0"),
+        ("net/ipv4/conf/daer0/accept_local", "1"),
+        ("net/ipv4/conf/daer0/arp_filter", "0"),
+        ("net/ipv4/conf/daer0/forwarding", "1"),
+        ("net/ipv6/conf/daer0/disable_ipv6", "0"),
+        ("net/ipv6/conf/daer0/forwarding", "1"),
+    ];
+
+    for (path, value) in HOST_KNOBS {
+        let full = format!("/proc/sys/{path}");
+        if let Err(error) = std::fs::write(&full, value) {
             if path.starts_with("net/ipv6/") {
-                // IPv6 is optional for a box that only proxies IPv4. A kernel built without
-                // IPv6 has no /proc/sys/net/ipv6 tree; refusing to attach would turn a
-                // working IPv4 proxy into a startup failure.
-                if let Err(error) = guard.write(path, value, scope) {
-                    daer_observe::warn!(daer_observe::EventCode::DatapathIpv6Unavailable, component = "sysctl", %error, "IPv6 sysctl is unavailable; continuing with IPv4");
-                }
+                daer_observe::warn!(
+                    daer_observe::EventCode::DatapathIpv6Unavailable,
+                    component = "sysctl",
+                    %error,
+                    "IPv6 sysctl is unavailable; continuing with IPv4"
+                );
                 continue;
             }
-            guard.write(path, value, scope)?;
-        }
-        Ok(guard)
-    }
-
-    fn write(&mut self, path: &str, value: &str, scope: Scope) -> Result<(), DatapathError> {
-        let previous = match scope {
-            Scope::Host => {
-                let full = format!("/proc/sys/{path}");
-                let previous = std::fs::read_to_string(&full).ok();
-                if previous.as_deref().map(str::trim) == Some(value) {
-                    // Already correct: record nothing, so drop does not restore a value it
-                    // did not change.
-                    return Ok(());
-                }
-                std::fs::write(&full, value).map_err(|error| {
-                    DatapathError::Device(format!("cannot write {full} = {value}: {error}"))
-                })?;
-                previous
-            }
-            Scope::Ingress => {
-                let key = path.strip_prefix("net/").unwrap_or(path);
-                let previous = self.namespace.write_sysctl(key, value).map_err(|error| {
-                    DatapathError::Device(format!(
-                        "cannot write net/{key} = {value} in {}: {error}",
-                        self.namespace.name()
-                    ))
-                })?;
-                if previous.as_deref().map(str::trim) == Some(value) {
-                    return Ok(());
-                }
-                previous
-            }
-        };
-        self.written.push((path.to_owned(), previous, scope));
-        Ok(())
-    }
-}
-
-impl Drop for Sysctl {
-    fn drop(&mut self) {
-        for (path, previous, scope) in self.written.drain(..).rev() {
-            let Some(value) = previous else {
-                continue;
-            };
-            match scope {
-                Scope::Host => {
-                    if let Err(error) = std::fs::write(format!("/proc/sys/{path}"), value.trim()) {
-                        daer_observe::warn!(daer_observe::EventCode::DatapathSysctlRestoreFailed,%error, path, "could not restore a host sysctl");
-                    }
-                }
-                Scope::Ingress => {
-                    let key = path.strip_prefix("net/").unwrap_or(&path);
-                    // The namespace is deleted after this guard, so a failure here has no
-                    // surviving state to restore.
-                    let _ = self.namespace.write_sysctl(key, value.trim());
-                }
-            }
+            return Err(DatapathError::Device(format!(
+                "cannot write {full} = {value}: {error}"
+            )));
         }
     }
+    Ok(())
 }
 
 /// The listener file descriptors the datapath hands redirected flows to.
@@ -1226,42 +1017,10 @@ mod tests {
     }
 
     #[test]
-    fn every_policy_route_command_invokes_ip_first() {
-        // The failure this pins: the vectors used to start with the family selector,
-        // so `run` executed `-4` as a program and the daemon reported
-        // "`-4` is not installed" before it ever tried `ip`.
-        for family in [Family::V4, Family::V6] {
-            for command in [family.iif_rule(), family.iif_rule_del()] {
-                assert_eq!(
-                    command.first().map(String::as_str),
-                    Some("ip"),
-                    "{command:?}"
-                );
-            }
-            for command in [
-                family.route().to_vec(),
-                family.route_with_table(),
-                family.route_del(),
-            ] {
-                assert_eq!(command.first().copied(), Some("ip"), "{command:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_policy_rule_is_keyed_by_ingress_not_by_mark() {
-        // The falsifier for the listener-reply loop: a mark-keyed rule would also match
-        // daer's own marked replies, which are routed back through `daer0peer`. The ingress
-        // interface is the only property that distinguishes a redirected packet from a
-        // listener reply.
-        for family in [Family::V4, Family::V6] {
-            let rule = family.iif_rule();
-            assert!(rule.iter().any(|part| part == "iif"), "{rule:?}");
-            assert!(rule.iter().any(|part| part == PEER), "{rule:?}");
-            assert!(!rule.iter().any(|part| part == "fwmark"), "{rule:?}");
-            let delete = family.iif_rule_del();
-            assert!(delete.iter().any(|part| part == "del"), "{delete:?}");
-        }
+    fn deleting_an_absent_device_is_a_no_op() {
+        // Negative control: `delete_device_if_exists` short-circuits on `ifindex` without
+        // spawning a subprocess or panicking when the interface does not exist.
+        delete_device_if_exists("definitely-not-an-interface");
     }
 
     #[test]
@@ -1283,6 +1042,14 @@ mod tests {
         // sanity check on the interface lookup being usable in a sandbox.
         assert!(interface_exists("lo"));
         assert!(ifindex("lo").expect("lo has an ifindex") > 0);
+        assert!(
+            ifindex("definitely-not-an-interface").is_err(),
+            "negative control: absent interface must fail ifindex"
+        );
+        assert!(
+            link_mac("lo").is_err(),
+            "negative control: loopback (ARPHRD_LOOPBACK) must not be accepted as Ethernet MAC"
+        );
     }
 
     #[test]

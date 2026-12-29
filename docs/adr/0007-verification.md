@@ -37,7 +37,7 @@ Both halves are wrong:
    reply from origin alone: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
    ```
 
-The test was green, `docs/dev/kernel-test-plan.md` cited it as the userland half of the
+The test was green, `docs/dev/guides/kernel-test-plan.md` cited it as the userland half of the
 proof, and the data path it claimed to cover had never executed once.
 
 This is not an isolated slip; it is a category. `scripts/verify/kernel-check.sh` proves the

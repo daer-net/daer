@@ -2,45 +2,17 @@
 
 //! Resolving `[[subscription]]` into the node pool.
 //!
-//! # Why this is a separate step
-//!
-//! A generation is a **pure function of a configuration**: given the same
-//! `Config`, `Router::new` must produce the same router, with no I/O and no clock.
-//! That is what makes a reload atomic and a decision reproducible, and it is the
-//! property the handover and explain tests rely on.
-//!
-//! Fetching is the opposite — network I/O, timeouts, a mutable cache — so it
-//! happens *before* a generation is built and its result is folded into
-//! `config.node`. By the time `Router::new` runs, a subscription is
-//! indistinguishable from an inline `[[node]]`.
-//!
-//! ```text
-//!   Config (with [[subscription]])
-//!         │  resolve_subscriptions()   ← the only async, fallible step
-//!         ▼
-//!   Config (node pool = inline + fetched)
-//!         │  Generations::reload()     ← pure, synchronous, testable
-//!         ▼
-//!   Router
-//! ```
-//!
-//! # Failure policy
-//!
-//! A subscription that cannot be fetched **does not fail the configuration** if a
-//! cache can supply its nodes: a flaky endpoint must not take a working proxy down
-//! at restart. It *is* reported, per subscription, with the tag and the reason.
-//!
-//! If no cache exists and nothing was fetched, that subscription contributed zero
-//! nodes. The caller decides whether that is fatal — `daer config validate` treats
-//! it as an error, because a validation that passes a configuration with no usable
-//! nodes is a validation nobody should trust.
+//! Stage fresh or revalidated cached nodes before constructing a generation (ADR-0062).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::Context;
 use daer_config::{Config, Node};
 use daer_outbound::SocketConfig;
-use daer_outbound::subscription::{self, ResolvedSubscription};
+use daer_outbound::subscription::{
+    self, Cache, Format, Snapshot, SubscriptionError, SubscriptionMetadata,
+};
 
 /// How long one subscription fetch may take, end to end.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -55,134 +27,228 @@ pub fn cache_directory(config_directory: &std::path::Path) -> PathBuf {
     config_directory.join("persist.d")
 }
 
-/// What resolving a configuration's subscriptions did.
-#[derive(Debug, Clone, Default)]
-pub struct Resolution {
-    /// One entry per declared subscription, in configuration order.
-    pub subscriptions: Vec<ResolvedSubscription>,
-    /// Node tags that came from a subscription, so a report can say where a node
-    /// came from.
-    pub from_subscription: usize,
-}
-
-impl Resolution {
-    /// True when every declared subscription produced at least one node.
-    #[must_use]
-    pub fn all_usable(&self) -> bool {
-        self.subscriptions.iter().all(|sub| sub.is_usable())
-    }
-
-    /// The subscriptions that produced no node.
-    #[must_use]
-    pub fn failed(&self) -> Vec<&ResolvedSubscription> {
-        self.subscriptions
-            .iter()
-            .filter(|sub| !sub.is_usable())
-            .collect()
-    }
-
-    /// A one-line summary per subscription, safe to log.
-    #[must_use]
-    pub fn describe(&self) -> String {
-        if self.subscriptions.is_empty() {
-            return "no subscriptions".to_owned();
-        }
-        self.subscriptions
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
-}
-
-/// Folds every `[[subscription]]` in `config` into `config.node`.
-///
-/// Inline nodes keep their position and their tags; fetched nodes follow, tagged
-/// with the subscription's tag. Filter groups use `subtag(...)`, so the tag is what
-/// makes a fetched node selectable — losing it would silently make every
-/// subscription node invisible to every filter.
-pub async fn resolve_subscriptions(
-    config: &mut Config,
-    config_directory: &std::path::Path,
-) -> Resolution {
-    resolve_subscriptions_with(
-        config,
-        config_directory,
-        DEFAULT_TIMEOUT,
-        SocketConfig::default(),
+/// The same semantic import is used for live responses, cache replay and ad-hoc probes.
+pub fn import_links(links: &[String]) -> Vec<Node> {
+    import_with_options(
+        links,
+        &daer_outbound::DialerOptions::new(None, DEFAULT_TIMEOUT),
     )
-    .await
 }
 
-/// [`resolve_subscriptions`] with an explicit timeout and socket policy.
-pub async fn resolve_subscriptions_with(
+fn import_with_options(links: &[String], options: &daer_outbound::DialerOptions) -> Vec<Node> {
+    let mut dedup = daer_primitives::node_id::SlugDeduplicator::new();
+    let mut nodes = Vec::new();
+    for (index, url) in links.iter().enumerate() {
+        let fragment = url
+            .split_once('#')
+            .map(|(_, fragment)| daer_primitives::encoding::percent_decode(fragment))
+            .unwrap_or_default();
+        let slug = dedup.next_slug(&fragment, index);
+        let result = Node::from_link(url).and_then(|mut node| {
+            node.name = Some(slug);
+            node.endpoint.validate()?;
+            daer_outbound::NodeDialer::from_node(&node, options.clone())
+                .map_err(|_| "unsupported transport".to_owned())?;
+            Ok(node)
+        });
+        match result {
+            Ok(node) => nodes.push(node),
+            Err(_) => {
+                // Parser errors may contain untrusted URI values.
+                let link = daer_observe::RedactedLink::new(url);
+                daer_observe::warn!(daer_observe::EventCode::SubscriptionLinkRejected,
+                    scheme = %link.scheme(), link = %link, index = index + 1,
+                    "invalid or unsupported subscription link");
+            }
+        }
+    }
+    nodes
+}
+
+/// Report unsupported hints once per source. Never print URI data.
+pub fn link_warnings(nodes: &[Node]) -> impl Iterator<Item = String> {
+    let tfo = nodes
+        .iter()
+        .filter(|node| node.link_options.request_tfo)
+        .count();
+    let fp = nodes
+        .iter()
+        .filter(|node| node.link_options.request_fingerprint && !matches!(
+            &node.endpoint,
+            daer_config::NodeEndpoint::Vless(vless)
+                if matches!(&vless.security, daer_config::SecurityConfig::Tls(tls) if tls.fingerprint.is_some())
+        ))
+        .count();
+    [
+        (tfo, "TCP Fast Open (tfo)"),
+        (fp, "fingerprint (fp) outside TLS"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, hint)| format!("ignored unsupported {hint} on {count} node(s)"))
+}
+
+/// A successful import. A fallback always carries the reason for using the cache.
+#[derive(Debug)]
+pub struct ResolvedSubscription {
+    pub name: String,
+    pub accepted: usize,
+    pub rejected: usize,
+    pub format: Format,
+    pub fetched_at: u64,
+    pub metadata: SubscriptionMetadata,
+    pub fallback: Option<SubscriptionError>,
+}
+
+impl std::fmt::Display for ResolvedSubscription {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: {} node(s) [{}]",
+            self.name,
+            self.accepted,
+            self.format.as_str()
+        )?;
+        if self.rejected > 0 {
+            write!(f, ", {} rejected", self.rejected)?;
+        }
+        if let Some(error) = &self.fallback {
+            write!(
+                f,
+                " (from cache, fetched at Unix {}) — {error}",
+                self.fetched_at
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Staged {
+    pub reports: Vec<ResolvedSubscription>,
+    pub writes: Vec<(Cache, Snapshot)>,
+    pub warnings: Vec<String>,
+}
+
+struct Import {
+    snapshot: Snapshot,
+    nodes: Vec<Node>,
+}
+
+impl Import {
+    fn validate(
+        snapshot: Snapshot,
+        options: &daer_outbound::DialerOptions,
+    ) -> Result<Self, SubscriptionError> {
+        let nodes = import_with_options(&snapshot.links, options);
+        if nodes.is_empty() {
+            return Err(SubscriptionError::NoSupportedNodes);
+        }
+        Ok(Self { snapshot, nodes })
+    }
+}
+
+/// Stage the complete pool. The loader publishes after checking detours and routed pools.
+pub(crate) async fn resolve_subscriptions_with(
     config: &mut Config,
     config_directory: &std::path::Path,
     timeout: Duration,
     socket_config: SocketConfig,
-) -> Resolution {
-    if config.subscription.is_empty() {
-        return Resolution::default();
-    }
-
-    let cache = cache_directory(config_directory);
-    let resolved = subscription::resolve(
-        &config.subscription,
-        Some(cache.as_path()),
-        timeout,
-        socket_config,
-    )
-    .await;
-
-    // Inline nodes first: an operator's explicit list is the authority, and a
-    // subscription lives in its own `@<sub_name>:<slug>` namespace (ADR-0058).
-    let mut added = 0usize;
-    for entry in &resolved {
-        let mut dedup = daer_primitives::node_id::SlugDeduplicator::new();
-        for (index, raw_url) in entry.links.iter().enumerate() {
-            let url = daer_outbound::subscription::normalize_link(raw_url);
-            let raw_fragment = url
-                .split_once('#')
-                .map(|(_, frag)| daer_primitives::encoding::percent_decode(frag))
-                .unwrap_or_default();
-            let slug = dedup.next_slug(&raw_fragment, index);
-            let node_name = daer_primitives::node_id::format_subscription_node(&entry.name, &slug);
-
-            let mut node = match Node::from_link(&url) {
-                Ok(node) => node,
-                Err(e) => {
-                    // A subscription link is a credential carrier. The only safe spelling in
-                    // a log or an incident bundle is the scheme plus an explicit redaction
-                    // marker; the name is operator-chosen and is not secret.
-                    let link = daer_observe::RedactedLink::new(&url);
-                    daer_observe::warn!(
-                        daer_observe::EventCode::SubscriptionLinkRejected,
-                        scheme = %link.scheme(),
-                        link = %link,
-                        node = %node_name,
-                        error = %e,
-                        "unsupported subscription node link (skipped)"
-                    );
-                    continue;
-                }
-            };
-            node.name = Some(node_name);
-            node.detour = entry.detour.clone();
-            node.subscription = Some(entry.name.clone());
-            config.node.push(node);
-            added += 1;
+    options: &daer_outbound::DialerOptions,
+) -> anyhow::Result<Staged> {
+    let mut staged = Staged::default();
+    let mut imported = Vec::new();
+    for sub in &config.subscription {
+        let name = sub.name.as_str();
+        let cache = sub
+            .persist
+            .then(|| Cache::new(cache_directory(config_directory), name));
+        let fetched = subscription::fetch(&sub.url, timeout, socket_config.clone())
+            .await
+            .and_then(|decoded| Import::validate(Snapshot::new(decoded), options));
+        let (import, fallback) = match fetched {
+            Ok(import) => (import, None),
+            Err(error) => {
+                let cached = cache
+                    .as_ref()
+                    .map(Cache::read)
+                    .transpose()
+                    .with_context(|| {
+                        format!("subscription {name:?} failed ({error}), cache unreadable")
+                    })?
+                    .flatten()
+                    .with_context(|| {
+                        format!("subscription {name:?} failed ({error}), no cache available")
+                    })?;
+                let import = Import::validate(cached, options).with_context(|| {
+                    format!("subscription {name:?} failed ({error}), cache unusable")
+                })?;
+                (import, Some(error))
+            }
+        };
+        let Import { snapshot, nodes } = import;
+        let report = ResolvedSubscription {
+            name: name.to_owned(),
+            accepted: nodes.len(),
+            rejected: snapshot
+                .rejected
+                .saturating_add(snapshot.links.len() - nodes.len()),
+            format: snapshot.format,
+            fetched_at: snapshot.fetched_at,
+            metadata: snapshot.metadata.clone(),
+            fallback,
+        };
+        if report.fallback.is_none()
+            && let Some(cache) = cache
+        {
+            staged.writes.push((cache, snapshot));
         }
+        if report.fallback.is_some() || report.rejected > 0 {
+            staged.warnings.push(report.to_string());
+        }
+        staged.warnings.extend(
+            link_warnings(&nodes).map(|warning| format!("subscription {name:?}: {warning}")),
+        );
+        for mut node in nodes {
+            node.name = Some(daer_primitives::node_id::format_subscription_node(
+                name,
+                &node.label(),
+            ));
+            node.detour.clone_from(&sub.detour);
+            node.subscription = Some(name.to_owned());
+            imported.push(node);
+        }
+        staged.reports.push(report);
     }
-
-    Resolution {
-        subscriptions: resolved,
-        from_subscription: added,
-    }
+    config.node.extend(imported);
+    Ok(staged)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_supported_tls_profiles_enter_the_pool() {
+        let link = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@192.0.2.1:443?encryption=none&security=tls&sni=example.com";
+        let nodes = import_links(&[
+            format!("{link}&fp=chrome#supported"),
+            format!("{link}&fp=unknown-test-preset#unsupported"),
+        ]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].label(), "supported");
+        assert!(link_warnings(&nodes).next().is_none());
+    }
+
+    fn snapshot(links: &[String]) -> Snapshot {
+        Snapshot {
+            links: links.to_vec(),
+            metadata: Default::default(),
+            format: Format::Plain,
+            rejected: 0,
+            fetched_at: 1,
+        }
+    }
 
     fn config_with(source: &str) -> Config {
         daer_config::toml_config::load_str(source).expect("config")
@@ -199,12 +265,13 @@ mod tests {
             std::path::Path::new("."),
             Duration::ZERO,
             SocketConfig::default(),
+            &daer_outbound::DialerOptions::new(None, DEFAULT_TIMEOUT),
         )
-        .await;
+        .await
+        .unwrap()
+        .reports;
         assert_eq!(config.node.len(), before);
-        assert!(resolution.subscriptions.is_empty());
-        assert!(resolution.all_usable(), "vacuously true");
-        assert_eq!(resolution.describe(), "no subscriptions");
+        assert!(resolution.is_empty());
     }
 
     #[tokio::test]
@@ -222,19 +289,13 @@ mod tests {
             &directory,
             Duration::from_millis(500),
             SocketConfig::default(),
+            &daer_outbound::DialerOptions::new(None, DEFAULT_TIMEOUT),
         )
-        .await;
-
-        assert!(config.node.is_empty(), "nothing was fetched");
-        assert_eq!(resolution.subscriptions.len(), 1);
-        assert!(!resolution.all_usable());
-        assert_eq!(resolution.failed().len(), 1);
-        let rendered = resolution.describe();
-        assert!(rendered.contains("dead"), "{rendered}");
-        assert!(
-            rendered.contains("0 node"),
-            "the report must state the outcome: {rendered}"
-        );
+        .await
+        .unwrap_err();
+        assert!(config.node.is_empty());
+        assert!(resolution.to_string().contains("dead"));
+        assert!(resolution.to_string().contains("no cache"));
         let _ = std::fs::remove_dir_all(&directory);
     }
 
@@ -245,7 +306,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         let cache = daer_outbound::subscription::Cache::new(cache_directory(&directory), "tag");
         cache
-            .write(&["ss://YWVzLTI1Ni1nY206cA@1.2.3.4:8388#cached".to_owned()])
+            .write(&snapshot(&[
+                "ss://YWVzLTI1Ni1nY206cA@1.2.3.4:8388#cached".to_owned()
+            ]))
             .expect("writes");
 
         let mut config = config_with(
@@ -256,31 +319,30 @@ mod tests {
             &directory,
             Duration::from_millis(500),
             SocketConfig::default(),
+            &daer_outbound::DialerOptions::new(None, DEFAULT_TIMEOUT),
         )
-        .await;
+        .await
+        .unwrap()
+        .reports;
 
         assert_eq!(config.node.len(), 1, "the cache supplied the node");
-        assert!(resolution.subscriptions[0].from_cache);
-        assert!(resolution.all_usable());
-        assert!(
-            resolution.subscriptions[0].error.is_some(),
-            "the fetch failure is still reported"
-        );
+        assert!(resolution[0].fallback.is_some());
+        assert_eq!(resolution[0].accepted, 1);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[tokio::test]
     async fn fetched_nodes_are_tagged_with_the_subscription() {
-        // `subtag(...)` filters are the only way a group selects subscription nodes,
-        // so a node without its tag is a node no group can reach.
+        // `sub(...)` filters use the subscription name,
+        // so the importer must preserve provenance.
         let directory = std::env::temp_dir().join(format!("daer-sub-tags-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let cache = daer_outbound::subscription::Cache::new(cache_directory(&directory), "mysub");
         cache
-            .write(&[
+            .write(&snapshot(&[
                 "ss://YWVzLTI1Ni1nY206cA@1.2.3.4:8388#a".to_owned(),
                 "ss://YWVzLTI1Ni1nY206cA@1.2.3.5:8388#b".to_owned(),
-            ])
+            ]))
             .expect("writes");
 
         let mut config = config_with(
@@ -291,8 +353,11 @@ mod tests {
             &directory,
             Duration::from_millis(500),
             SocketConfig::default(),
+            &daer_outbound::DialerOptions::new(None, DEFAULT_TIMEOUT),
         )
-        .await;
+        .await
+        .unwrap()
+        .reports;
 
         assert_eq!(config.node.len(), 2);
         for node in &config.node {
@@ -314,12 +379,12 @@ mod tests {
         let cache =
             daer_outbound::subscription::Cache::new(cache_directory(&directory), "superman");
         cache
-            .write(&[
+            .write(&snapshot(&[
                 "ss://YWVzLTI1Ni1nY206cA@1.2.3.4:8388#US%20VIP%2001".to_owned(),
                 "ss://YWVzLTI1Ni1nY206cA@1.2.3.5:8388#US_VIP_01".to_owned(),
                 "ss://YWVzLTI1Ni1nY206cA@1.2.3.6:8388#%F0%9F%87%AD%F0%9F%87%B0%20%E9%A6%99%E6%B8%AF%2001%20%7C%20IPLC".to_owned(),
                 "ss://YWVzLTI1Ni1nY206cA@1.2.3.7:8388".to_owned(),
-            ])
+            ]))
             .expect("writes");
 
         let mut config = config_with(
@@ -330,8 +395,11 @@ mod tests {
             &directory,
             Duration::from_millis(500),
             SocketConfig::default(),
+            &daer_outbound::DialerOptions::new(None, DEFAULT_TIMEOUT),
         )
-        .await;
+        .await
+        .unwrap()
+        .reports;
 
         let names: Vec<&str> = config
             .node

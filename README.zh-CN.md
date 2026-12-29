@@ -25,4 +25,4 @@ sudo systemctl enable --now daer
 
 升级后运行 `sudo systemctl restart daer`。
 
-[部署与排障](docs/how-to/deployment.md) · [命令参考](docs/reference/cli.md) · [从源码构建](docs/dev/build-and-run.md) · [AGPL-3.0](LICENSE)
+[部署与排障](docs/how-to/deployment.md) · [命令参考](docs/reference/cli.md) · [从源码构建](docs/dev/guides/build-and-run.md) · [AGPL-3.0](LICENSE)

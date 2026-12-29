@@ -131,5 +131,5 @@ They still own `DAER_REQUIRE`, sudo, nftables and network namespaces. The old
 - nextest is a development dependency of the workflow, not of the product. `cargo test` remains
   sufficient to run the suite; nextest is how the layers are selected and reported.
 - The known gaps (coverage, mutation testing, soak) remain explicit in
-  `docs/dev/testing.md`; closing one is a test change with a falsifier, not a documentation
+  `docs/dev/guides/testing.md`; closing one is a test change with a falsifier, not a documentation
   claim.

@@ -74,6 +74,9 @@ pub const HOST_IPV6: &str = "fe80::ecee:eeff:feee:eeee";
 /// The peer's IPv6 link-local address, which gives IPv6 replies a source interface.
 pub const PEER_IPV6: &str = "fe80::ecee:eeff:feee:eeef";
 
+/// The policy routing table number inside the private ingress namespace (`daer0ns`).
+const INGRESS_TABLE: &str = "2023";
+
 /// The iproute2 namespace directory.
 ///
 /// It is a private tmpfs in the daemon's mount namespace, so the mounts created below share
@@ -243,62 +246,44 @@ pub struct IngressNamespace {
 }
 
 impl IngressNamespace {
-    /// Creates a fresh namespace and brings its loopback up.
+    /// Creates a fresh named network namespace directly via `unshare(CLONE_NEWNET)` and
+    /// `mount(MS_BIND)` (zero subprocess spawns).
     ///
-    /// A namespace with the same name from an earlier crash is deleted first. That is
-    /// deliberate: the devices and policy inside it belong to an ingress that no longer
-    /// exists, and adopting them would make the new run inherit stale state.
+    /// A namespace with the same name from an earlier crash is detached and unlinked first.
+    /// That is deliberate: the devices and policy inside it belong to an ingress that no
+    /// longer exists, and adopting them would make the new run inherit stale state.
     ///
     /// # Errors
     ///
-    /// Returns [`DatapathError::Device`] with the failing `ip` command when the namespace
-    /// cannot be created, or when its loopback cannot be brought up.
+    /// Returns [`DatapathError::Device`] when the daemon lock is held, the mount namespace
+    /// cannot be isolated, or the fresh namespace cannot be created and bind-mounted.
     pub fn create() -> Result<Self, DatapathError> {
         let lock = DaemonLock::acquire()?;
-        // The namespace mount has to be private before `ip netns add` creates it. `main`
-        // does this before the runtime starts; the call here covers the privileged test and
-        // any caller that reaches the guard without going through `main`.
+        // The namespace mount has to be private before creating the bind mount. `main` does
+        // this before the runtime starts; the call here covers privileged tests and any
+        // caller that reaches the guard without going through `main`.
         isolate_ingress_mounts()?;
-        let stale = namespace_path(INGRESS_NETNS);
-        if stale.exists() {
-            let output = Command::new("ip")
-                .args(["netns", "del", INGRESS_NETNS])
-                .output()
-                .map_err(|error| {
-                    DatapathError::Device(format!(
-                        "cannot run `ip netns del {INGRESS_NETNS}` for the stale ingress: {error}"
-                    ))
-                })?;
-            if !output.status.success() {
+        let path = namespace_path(INGRESS_NETNS);
+        if path.exists() {
+            remove_ingress_namespace();
+            if path.exists() {
                 return Err(DatapathError::Device(format!(
-                    "cannot remove the stale ingress namespace {INGRESS_NETNS}: {}; \
+                    "cannot remove the stale ingress namespace {INGRESS_NETNS}; \
                      unmount {} or reboot, then start daer again",
-                    String::from_utf8_lossy(&output.stderr).trim(),
-                    stale.display()
+                    path.display()
                 )));
             }
         }
-        let output = Command::new("ip")
-            .args(["netns", "add", INGRESS_NETNS])
-            .output()
-            .map_err(|error| {
-                DatapathError::Device(format!(
-                    "cannot run `ip netns add {INGRESS_NETNS}`: {error}"
-                ))
-            })?;
-        if !output.status.success() {
-            return Err(DatapathError::Device(format!(
-                "`ip netns add {INGRESS_NETNS}` failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        let namespace = Self {
+        create_named_namespace(&path).map_err(|error| {
+            DatapathError::Device(format!(
+                "cannot create private ingress namespace {INGRESS_NETNS}: {error}"
+            ))
+        })?;
+        Ok(Self {
             name: INGRESS_NETNS.to_owned(),
-            path: namespace_path(INGRESS_NETNS),
+            path,
             _lock: lock,
-        };
-        namespace.link_up("lo")?;
-        Ok(namespace)
+        })
     }
 
     /// The namespace name, for commands and logs.
@@ -356,90 +341,43 @@ impl IngressNamespace {
         })?
     }
 
-    /// Runs an `ip` invocation in this namespace and requires success.
-    fn ip(&self, args: &[&str]) -> Result<(), DatapathError> {
-        let output = self
-            .command("ip", args)
-            .map_err(|error| DatapathError::Device(format!("network namespace: {error}")))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(DatapathError::Device(format!(
-            "`ip {}` failed in {}: {}",
-            args.join(" "),
-            self.name,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+    /// Runs an `ip -n <namespace> [family] -batch -` script without an extra `setns` thread.
+    fn ip_batch(&self, family: Option<&'static str>, script: &str) -> Result<(), DatapathError> {
+        datapath::run_ip_batch_in(Some(&self.name), family, false, script)
     }
 
-    /// Gives the peer an address and a default route back through the host end.
+    /// Configures `lo`, `daer0peer`, return routes, permanent host neighbors, and the
+    /// `iif daer0peer -> table 2023 -> local default dev lo` policy routing inside `daer0ns`
+    /// in one IPv4 batch and one best-effort IPv6 batch.
     ///
-    /// The listener replies from the original destination address, which is not an address
-    /// assigned in this namespace. A transparent socket may still bind it, but the packet
-    /// needs an output route and a next-hop link address. The host end is addressed with a
-    /// link-local IPv4 next hop, its MAC is installed as a permanent neighbor, and the
-    /// default route goes through it; the host then forwards the reply to the client.
+    /// # Why the rule is keyed by ingress interface, not fwmark
+    ///
+    /// Every packet arriving on `daer0peer` is a redirected packet, while listener replies
+    /// are deliberately marked with `so-mark` so the host treats them as daer's own egress.
+    /// A mark-keyed rule inside `daer0ns` would capture those replies back to `lo` instead
+    /// of sending them out through `daer0peer` (ADR-0038).
     ///
     /// # Errors
     ///
     /// IPv4 is required. IPv6 is configured best-effort: a host with IPv6 disabled must
     /// still proxy IPv4, so its failure is logged rather than fatal.
     pub fn configure_peer(&self, host_mac: [u8; 6]) -> Result<(), DatapathError> {
-        self.ip(&["addr", "add", &format!("{PEER_IPV4}/32"), "dev", PEER])?;
-        self.ip(&[
-            "route",
-            "add",
-            &format!("{HOST_IPV4}/32"),
-            "dev",
-            PEER,
-            "scope",
-            "link",
-        ])?;
-        self.ip(&["route", "add", "default", "via", HOST_IPV4, "dev", PEER])?;
         let mac = format_mac(host_mac);
-        self.ip(&[
-            "neigh",
-            "replace",
-            HOST_IPV4,
-            "lladdr",
-            &mac,
-            "dev",
-            PEER,
-            "nud",
-            "permanent",
-        ])?;
+        let ipv4_batch = ingress_ipv4_batch(&mac);
+        self.ip_batch(Some("-4"), &ipv4_batch)?;
 
         // IPv6 follows the same shape. The host end's link-local address is added by
-        // `PreparedIngress::prepare`; here the namespace needs a default route and a
-        // permanent neighbor for it. A kernel built without IPv6 rejects these commands,
-        // and that must not prevent IPv4 proxying.
-        let _ = self.write_sysctl("ipv6/conf/daer0peer/disable_ipv6", "0");
-        if let Err(error) = self.ip(&[
-            "-6",
-            "addr",
-            "add",
-            &format!("{PEER_IPV6}/64"),
-            "dev",
-            PEER,
-            "nodad",
-        ]) {
-            daer_observe::warn!(daer_observe::EventCode::NetnsIpv6Unavailable, component = "address", %error, "IPv6 ingress address is unavailable");
-        }
-        if let Err(error) = self.ip(&["route", "add", "default", "via", HOST_IPV6, "dev", PEER]) {
-            daer_observe::warn!(daer_observe::EventCode::NetnsIpv6Unavailable, component = "route", %error, "IPv6 ingress route is unavailable");
-        }
-        if let Err(error) = self.ip(&[
-            "neigh",
-            "replace",
-            HOST_IPV6,
-            "lladdr",
-            &mac,
-            "dev",
-            PEER,
-            "nud",
-            "permanent",
-        ]) {
-            daer_observe::warn!(daer_observe::EventCode::NetnsIpv6Unavailable, component = "neighbor", %error, "IPv6 ingress neighbor is unavailable");
+        // `PreparedIngress::prepare`; here the namespace needs its address, default route,
+        // permanent neighbor, and table-2023 local delivery policy. A kernel built without
+        // IPv6 rejects these commands, and that must not prevent IPv4 proxying.
+        let ipv6_batch = ingress_ipv6_batch(&mac);
+        if let Err(error) = self.ip_batch(Some("-6"), &ipv6_batch) {
+            daer_observe::warn!(
+                daer_observe::EventCode::NetnsIpv6Unavailable,
+                component = "peer",
+                %error,
+                "IPv6 ingress configuration is unavailable"
+            );
         }
         Ok(())
     }
@@ -496,24 +434,86 @@ impl IngressNamespace {
     }
 }
 
-/// Deletes the named ingress namespace, including the fallback for a missing `ip`.
+/// Builds the IPv4 `ip -4 -batch -` script for `daer0ns`.
+fn ingress_ipv4_batch(host_mac: &str) -> String {
+    format!(
+        "link set lo up\n\
+         link set {PEER} up\n\
+         addr add {PEER_IPV4}/32 dev {PEER}\n\
+         route add {HOST_IPV4}/32 dev {PEER} scope link\n\
+         route add default via {HOST_IPV4} dev {PEER}\n\
+         neigh replace {HOST_IPV4} lladdr {host_mac} dev {PEER} nud permanent\n\
+         rule add iif {PEER} table {INGRESS_TABLE}\n\
+         route replace local default dev lo table {INGRESS_TABLE}\n"
+    )
+}
+
+/// Builds the IPv6 `ip -6 -batch -` script for `daer0ns`.
+fn ingress_ipv6_batch(host_mac: &str) -> String {
+    format!(
+        "addr add {PEER_IPV6}/64 dev {PEER} nodad\n\
+         route add default via {HOST_IPV6} dev {PEER}\n\
+         neigh replace {HOST_IPV6} lladdr {host_mac} dev {PEER} nud permanent\n\
+         rule add iif {PEER} table {INGRESS_TABLE}\n\
+         route replace local default dev lo table {INGRESS_TABLE}\n"
+    )
+}
+
+/// Creates a fresh network namespace and bind-mounts it at `path` inside the daemon's
+/// private `/run/netns` tmpfs — the exact kernel operations `ip netns add` performs,
+/// without spawning a subprocess.
+fn create_named_namespace(path: &Path) -> io::Result<()> {
+    let _mount_point = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    let path_c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid namespace path"))?;
+    let mount_result = std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> io::Result<()> {
+                // SAFETY: `unshare(CLONE_NEWNET)` creates a fresh network namespace for this
+                // scoped thread only; the daemon's threads remain in the host namespace.
+                if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: Both pointers are valid NUL-terminated paths for the duration of the call.
+                if unsafe {
+                    libc::mount(
+                        c"/proc/thread-self/ns/net".as_ptr(),
+                        path_c.as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .join()
+            .map_err(|_| io::Error::other("network-namespace creation thread panicked"))?
+    });
+    if let Err(error) = mount_result {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Detaches and unlinks the named ingress namespace directly via `umount2(MNT_DETACH)` and
+/// `unlink(2)`, avoiding a subprocess spawn during teardown.
 ///
-/// `ip netns del` is the normal path: it unmounts `/run/netns/daer0ns` and unlinks the mount
-/// point. If `ip` is unavailable, the namespace is still a bind mount; detaching it and
-/// unlinking the path is the same operation the tool performs. The function is idempotent so
-/// the RAII guard and a partial-creation path can both call it.
+/// The function is idempotent so the RAII guard and partial-creation paths can both call it.
 pub(crate) fn remove_ingress_namespace() {
     let path = namespace_path(INGRESS_NETNS);
-    let output = Command::new("ip")
-        .args(["netns", "del", INGRESS_NETNS])
-        .output();
-    if output.is_ok_and(|output| output.status.success()) && !path.exists() {
+    if !path.exists() {
         return;
     }
 
-    // The namespace is mounted by `ip netns add`; a plain `remove_file` would fail with
-    // EBUSY. `MNT_DETACH` is what `ip netns del` uses, and it releases the mount even when a
-    // process still holds a reference to the namespace.
+    // The namespace is a bind mount created by `ip netns add`; a plain `remove_file` would
+    // fail with EBUSY. `MNT_DETACH` is the exact syscall `ip netns del` issues.
     if let Ok(path_c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
         // SAFETY: `path_c` is a valid NUL-terminated path for the duration of the call.
         unsafe {
@@ -553,33 +553,83 @@ pub struct PreparedIngress {
 }
 
 impl PreparedIngress {
-    /// Creates the namespace first, then the veth pair with the peer already inside it.
+    /// Creates the namespace first, creates the veth pair with the peer already inside it,
+    /// configures all per-device sysctls, and installs the namespace's return routes and
+    /// `table 2023` local-delivery policy.
     ///
     /// # Errors
     ///
     /// Returns [`DatapathError`] naming the failing step. A partially prepared namespace is
-    /// removed by its guard on drop; the host end is removed with its peer.
+    /// removed by its guard on drop; the host end and every namespace-scoped sysctl, route,
+    /// and policy rule vanish atomically with the namespace.
     pub fn prepare() -> Result<Self, DatapathError> {
+        const INGRESS_KNOBS: &[(&str, &str)] = &[
+            ("ipv4/conf/all/rp_filter", "0"),
+            ("ipv4/conf/all/arp_filter", "0"),
+            ("ipv4/conf/daer0peer/rp_filter", "0"),
+            ("ipv4/conf/daer0peer/accept_local", "1"),
+            ("ipv4/conf/daer0peer/arp_filter", "0"),
+            ("ipv4/conf/daer0peer/forwarding", "1"),
+            ("ipv6/conf/daer0peer/disable_ipv6", "0"),
+            ("ipv6/conf/daer0peer/forwarding", "1"),
+        ];
+
         // Host forwarding and martian settings are the operator's. Check them before creating
         // a device or changing a route; the daemon does not mutate global policy to work.
         datapath::check_host_sysctls()?;
 
         // The namespace exists before the pair. `create_device_pair` places the peer inside
-        // it in the same netlink operation that creates the host end, so there is no window
-        // in which both ends live in the host namespace. If the process dies at any later
-        // point, deleting the namespace destroys the peer and with it the host end.
+        // it in the same netlink operation that creates the host end and brings `daer0` up.
         let namespace = IngressNamespace::create()?;
         datapath::create_device_pair(namespace.name())?;
-        let peer_mac = namespace.link_mac(PEER)?;
         let device_mac = datapath::link_mac(DEVICE)?;
         let device_ifindex = datapath::ifindex(DEVICE)?;
 
-        namespace.link_up(PEER)?;
-        datapath::link_up(DEVICE)?;
-
+        // Configure host-side `daer0` sysctls (including enabling IPv6 before adding its
+        // link-local next-hop address).
+        datapath::apply_host_device_sysctls()?;
         if let Err(error) = datapath::add_ipv6_link_local(DEVICE) {
             daer_observe::warn!(daer_observe::EventCode::NetnsIpv6Unavailable, component = "host_nexthop", %error, "IPv6 host-side next hop is unavailable");
         }
+
+        // Single `setns(2)` thread to capture `daer0peer`'s MAC and apply every
+        // namespace-scoped sysctl (including `disable_ipv6 = 0` before IPv6 batch setup).
+        let ns_name = namespace.name().to_owned();
+        let (peer_mac, ipv6_warnings) = namespace
+            .with(move || -> Result<([u8; 6], Vec<String>), DatapathError> {
+                let peer_mac = datapath::link_mac(PEER)?;
+                let mut warnings = Vec::new();
+                for (key, value) in INGRESS_KNOBS {
+                    let full = format!("/proc/sys/net/{key}");
+                    if let Err(error) = std::fs::write(&full, value) {
+                        if key.starts_with("ipv6/") {
+                            warnings.push(format!("{full}: {error}"));
+                            continue;
+                        }
+                        return Err(DatapathError::Device(format!(
+                            "cannot write net/{key} = {value} in {ns_name}: {error}"
+                        )));
+                    }
+                }
+                Ok((peer_mac, warnings))
+            })
+            .map_err(|error| {
+                DatapathError::Device(format!(
+                    "cannot enter {} to configure peer sysctls and read MAC: {error}",
+                    namespace.name()
+                ))
+            })??;
+        for error in ipv6_warnings {
+            daer_observe::warn!(
+                daer_observe::EventCode::DatapathIpv6Unavailable,
+                component = "sysctl",
+                %error,
+                "IPv6 sysctl is unavailable; continuing with IPv4"
+            );
+        }
+
+        // Brings `lo` and `daer0peer` up and installs IPv4/IPv6 routes, permanent neighbors,
+        // and `iif daer0peer -> table 2023 -> local default` policy routing.
         namespace.configure_peer(device_mac)?;
 
         Ok(Self {
@@ -607,6 +657,41 @@ mod tests {
         assert_eq!(
             format_mac([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
             "02:00:00:00:00:01"
+        );
+    }
+
+    #[test]
+    fn ingress_policy_rules_are_keyed_by_iif_not_fwmark() {
+        // Falsifier for the listener-reply loop (ADR-0038): a mark-keyed rule inside
+        // `daer0ns` captures daer's own marked replies back to `lo`. Both families must key
+        // table 2023 on `iif daer0peer`, never `fwmark`, and must not prefix `-4`/`-6` inside
+        // batch lines (iproute2 requires the family flag on the CLI).
+        for batch in [
+            ingress_ipv4_batch("02:00:00:00:00:01"),
+            ingress_ipv6_batch("02:00:00:00:00:01"),
+        ] {
+            assert!(
+                batch.contains("rule add iif daer0peer table 2023"),
+                "{batch}"
+            );
+            assert!(
+                batch.contains("route replace local default dev lo table 2023"),
+                "{batch}"
+            );
+            assert!(
+                !batch.contains("fwmark"),
+                "mark-keyed rule would loop listener replies: {batch}"
+            );
+            for line in batch.lines() {
+                assert!(
+                    !line.starts_with("-4 ") && !line.starts_with("-6 "),
+                    "ip -batch lines must start with the object name, not family flag: {line}"
+                );
+            }
+        }
+        assert!(
+            ingress_ipv4_batch("02:00:00:00:00:01").contains("link set lo up"),
+            "loopback must be brought up before local delivery"
         );
     }
 

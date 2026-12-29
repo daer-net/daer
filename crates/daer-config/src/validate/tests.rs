@@ -56,6 +56,15 @@ fn an_election_url_mode_requires_a_url() {
     }];
     let error = normalize(&mut config).expect_err("url mode needs a URL");
     assert_eq!(error.field, "election.url");
+    config.election[0].url = Some("https://example.org/".into());
+    assert!(config.election[0].resolved_probe().udp_dns.is_empty());
+    config.election[0].udp_dns = Some(vec!["dns.example.org:53".into()]);
+    assert_eq!(
+        normalize(&mut config).unwrap_err().field,
+        "election.udp-dns"
+    );
+    config.election[0].udp_dns = Some(vec!["[::1]:53".into(), "192.0.2.1".into()]);
+    normalize(&mut config).unwrap();
 }
 
 #[test]
@@ -101,6 +110,14 @@ fn a_latency_election_cannot_disable_probing() {
         cooldown: None,
     }];
     let error = normalize(&mut config).expect_err("a latency election needs probes");
+    assert_eq!(error.field, "election.interval");
+
+    let election = &mut config.election[0];
+    election.kind = crate::model::ElectionKind::Random;
+    election.mode = Some(crate::model::ProbeMode::Url);
+    election.url = Some("https://example.org/".into());
+    let error = normalize(&mut config)
+        .expect_err("URL admission requires scheduled checks even for random selection");
     assert_eq!(error.field, "election.interval");
 }
 
@@ -261,6 +278,32 @@ fn sniff_timeout_shape_is_enforced() {
         error.to_string().contains("routing.sniff.timeout"),
         "{error}"
     );
+
+    let error = crate::toml_config::load_str(
+        "[routing.sniff]\nenabled = false\noverride-destination = true\n",
+    )
+    .expect_err("disabled forbids override-destination");
+    assert!(
+        error
+            .to_string()
+            .contains("routing.sniff.override-destination"),
+        "{error}"
+    );
+
+    let error = crate::toml_config::load_str("[routing.sniff]\noverride-destination = true\n")
+        .expect_err("omitted enabled forbids override-destination");
+    assert!(
+        error
+            .to_string()
+            .contains("routing.sniff.override-destination"),
+        "{error}"
+    );
+
+    let loaded = crate::toml_config::load_str(
+        "[routing.sniff]\nenabled = true\ntimeout = \"30ms\"\noverride-destination = true\n",
+    )
+    .expect("enabled with timeout accepts override-destination");
+    assert_eq!(loaded.routing.sniff.override_destination, Some(true));
 }
 
 #[test]
@@ -642,7 +685,7 @@ fn inline_node_and_subscription_names_reject_namespace_chars_and_whitespace() {
 
     let mut bad_sub = valid();
     bad_sub.subscription = vec![crate::model::Subscription {
-        name: Some("my:sub".to_owned()),
+        name: "my:sub".to_owned(),
         url: "https://example.com/sub".to_owned(),
         persist: false,
         detour: None,
@@ -657,13 +700,13 @@ fn inline_node_and_subscription_names_reject_namespace_chars_and_whitespace() {
     let mut dup_sub = valid();
     dup_sub.subscription = vec![
         crate::model::Subscription {
-            name: Some("panel".to_owned()),
+            name: "panel".to_owned(),
             url: "https://a.example.com/sub".to_owned(),
             persist: true,
             detour: None,
         },
         crate::model::Subscription {
-            name: Some("panel".to_owned()),
+            name: "panel".to_owned(),
             url: "https://b.example.com/sub".to_owned(),
             persist: true,
             detour: None,

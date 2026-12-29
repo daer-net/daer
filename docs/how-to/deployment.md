@@ -239,13 +239,15 @@ exits rather than serving when it cannot attach; `--no-datapath` is the explicit
 serving without it, and it says so at `WARN` because a daemon that forwards nothing is worse
 than one that refuses to start.
 
-`SIGHUP` reloads; `SIGTERM`/`SIGINT` stop accepting and give live flows up to ten seconds
-by default to finish. The shipped unit passes `--shutdown-timeout 5`, because a service
-restart should not wait on idle keep-alive connections; set it to `0` for an immediate stop.
-Under systemd the daemon reports `RELOADING=1`/`READY=1` around a reload and `STOPPING=1`
-before draining, so `systemctl status` shows the real lifecycle rather than `active` for a
-proxy that has not finished starting. A reload that fails to build publishes nothing, so a
-typo cannot stop a working proxy.
+`SIGHUP` (`systemctl reload daer`) reloads configuration, subscriptions, and rule sets
+without dropping live connections; `SIGTERM`/`SIGINT` (`systemctl restart daer`) stop
+accepting and immediately detach the datapath by default (`--shutdown-timeout 0`,
+[ADR-0066](../adr/0066-fast-transparent-shutdown.md)) so restarts stay sub-second without
+blackholing new connections. Pass `--shutdown-timeout <SECONDS>` when a bounded drain is
+explicitly desired. Under systemd the daemon reports `RELOADING=1`/`READY=1` around a
+reload and `STOPPING=1` on shutdown, so `systemctl status` shows the real lifecycle rather
+than `active` for a proxy that has not finished starting. A reload that fails to build
+publishes nothing, so a typo cannot stop a working proxy.
 
 ## The DNS resolver, transparent interception, and `dns.bind`
 
@@ -465,7 +467,10 @@ OOMScoreAdjust=-100
 # mutates kernel state, and Type=notify above makes systemd wait for that gate. Running
 # `daer check` first repeated every subscription and rule-set fetch on each start and
 # restart, doubling startup network work without adding a check.
-ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o --shutdown-timeout 5
+# Shutdown defaults to `--shutdown-timeout 0` (ADR-0066): detach immediately on `SIGTERM`
+# so restarts stay sub-second without blackholing new connections. Use `systemctl reload`
+# (`SIGHUP`) for zero-downtime configuration, rule, and subscription updates.
+ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o
 ExecReload=/usr/bin/kill -HUP $MAINPID
 # There is deliberately no ExecStopPost. TCX links are fd-owned, the ingress namespace is
 # private to the process, and host-global sysctls are operator prerequisites (ADR-0042).
@@ -482,10 +487,10 @@ RestartPreventExitStatus=78
 
 # Timeout configuration.
 # Startup includes the daemon's bounded wait for a default route (120s), so systemd's clock
-# must not expire first. Stopping drains live flows for at most the 5s passed above, then
-# tears down the namespace and datapath; 15s leaves room for that without masking a hang.
+# must not expire first. Stopping detaches the datapath and tears down the private ingress
+# immediately (ADR-0066); 10s leaves headroom for kernel cleanup without masking a hang.
 TimeoutStartSec=180
-TimeoutStopSec=15
+TimeoutStopSec=10
 # SIGTERM goes to the main process only; the final SIGKILL covers any helper child a stuck
 # teardown left behind, without signalling the daemon twice.
 KillMode=mixed
@@ -624,8 +629,7 @@ as a failure in the other:
 | `cargo xtask e2e ingress` | does a redirected flow reach the daemon and come back? | `daer-control`, `daer-cli`, the relay, nftables |
 | `sudo ./scripts/delivery-check.sh --config <site.toml>` | does the real daemon deliver through TCX, and does `SIGKILL` release the host state? | a clean test host, a real node, `root` |
 
-The exact privileged commands are in
-[Testing §5](../dev/testing.md#5-ignored-tests-and-privileged-gates). The delivery check
+The delivery check
 changes host networking and needs a site-specific config on a clean, disposable test host. Do
 not run it on a production machine.
 
@@ -763,7 +767,7 @@ the shipped lists. Grant this permission only on hosts that need the feature.
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
 ExecStart=
-ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o --shutdown-timeout 5 --udp-reject
+ExecStart=/usr/bin/daer run -c /etc/daer/config.toml --object /usr/lib/daer/datapath.bpf.o --udp-reject
 ```
 
 Restart the service after reloading systemd. Check `datapath.udp_reject` in

@@ -24,7 +24,7 @@ default = "direct"
 
 For a minimal proxy setup (one pool, one election, basic DNS, and common local bypass rules),
 copy the repository's starter file `daer.example.toml` (installed to `/etc/daer/example.toml` by
-release packages).
+release packages). Add a node or subscription, then change `routing.default` from `"block"` to `"proxy"`.
 
 Validate without root and without touching host networking:
 

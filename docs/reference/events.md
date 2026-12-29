@@ -13,8 +13,6 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `daemon.interfaces_resolved` | `info` | interfaces resolved | `lan`, `wan` | — | — | — |
 | `daemon.listening` | `info` | listening for redirected flows | `port`, `so_mark`, `namespace`, `generation` | — | — | — |
 | `daemon.datapath_attached` | `info` | datapath attached | `port`, `namespace`, `device`, `peer`, `lan`, `wan`, `object` | — | — | — |
-| `daemon.datapath_rebuilt` | `info` | generation rebuilt with the datapath's flow facts | `generation` | — | — | — |
-| `daemon.datapath_rebuild_failed` | `warn` | could not rebuild the generation with the datapath's flow facts | `error` | `daemon.datapath_rebuild_failed` | `daemon.datapath_rebuild_failed` | mac/dscp/pname rules will not match until the generation rebuild succeeds; fix the reported error and reload. |
 | `daemon.config_warning` | `warn` | configuration warning | `warning` | `daemon.config_warning` | `daemon.config_warning` | Run `daer check` and fix the reported configuration warning. |
 | `daemon.dns_started` | `info` | dns server started | `plan`, `fake_ip` | — | — | — |
 | `daemon.dns_not_started` | `info` | dns server not started | — | — | — | — |
@@ -67,7 +65,7 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `provider.summary` | `info` | rule providers resolved | `summary` | — | — | — |
 | `election.probe_method_invalid` | `warn` | probe method is not GET or HEAD; falling back to HEAD | `method`, `error` | `election.probe_method_invalid` | `election.probe_method_invalid` | Use GET or HEAD for an election probe. |
 | `election.probe_udp_name` | `debug` | probe udp-dns entry is a name; not resolved | `entries` | — | — | — |
-| `subscription.link_rejected` | `warn` | unsupported subscription node link (skipped) | `scheme`, `node`, `error` | `subscription.link_rejected` | `subscription.link_rejected` | The link is not usable by this build; remove it or use a supported protocol. The link is redacted. |
+| `subscription.link_rejected` | `warn` | invalid or unsupported subscription link | `scheme`, `link`, `index` | `subscription.link_rejected` | `subscription.link_rejected` | The link is not usable by this build; remove it or use a supported protocol. The link is redacted. |
 | `flow.dns_mapping` | `debug` | flow resolved via dns mapping | `flow_id`, `generation`, `destination`, `domain` | — | — | — |
 | `flow.sniffed` | `debug` | flow sniffed | `flow_id`, `generation`, `destination`, `sniffed` | — | — | — |
 | `flow.not_sniffed` | `trace` | flow not sniffed | `flow_id`, `generation`, `destination`, `reason` | — | — | — |
@@ -130,10 +128,7 @@ Run `cargo xtask events --check` to fail on catalog drift.
 | `datapath.policy_partitioned` | `info` | datapath policy published as a partition | `generation`, `slot`, `entries`, `reasons` | — | — | — |
 | `datapath.republish_failed` | `error` | republishing kernel policy failed | `generation`, `error` | `datapath.republish_failed` | `datapath.republish_failed` | The kernel keeps the previous slot; inspect the object and `daer status` before the next reload. |
 | `datapath.object_missing` | `error` | cannot reach the datapath object | `reason` | `datapath.object_missing` | `datapath.object_missing` | Run `cargo xtask ebpf` or install the packaged datapath object at the configured path. |
-| `datapath.cleanup_failed` | `warn` | datapath cleanup failed | `error` | `datapath.cleanup_failed` | `datapath.cleanup_failed` | The ingress namespace is private; stopping the process releases it. Inspect the namespace with `nsenter --mount=/proc/<pid>/ns/mnt ip netns list` while the process lives. |
 | `datapath.ipv6_unavailable` | `warn` | IPv6 datapath is unavailable; IPv4 continues | `component`, `error` | `datapath.ipv6_unavailable` | `datapath.ipv6_unavailable` | Enable IPv6 forwarding/routing on the host if IPv6 clients are expected; IPv4 is unaffected. |
-| `datapath.sysctl_restore_failed` | `warn` | could not restore a host sysctl | `path`, `error` | `datapath.sysctl_restore_failed` | `datapath.sysctl_restore_failed` | The value is per-device and disappears with `daer0`; inspect `/proc/sys/net/ipv4/conf/daer0` while the device exists. |
-| `datapath.peer_detach_failed` | `warn` | could not detach the peer ingress link | `error` | `datapath.peer_detach_failed` | `datapath.peer_detach_failed` | The link is fd-owned and detaches with the process. Inspect `bpftool link show`; no qdisc or persistent filter is created. |
 | `datapath.telemetry_failed` | `warn` | datapath telemetry read failed | `error` | `datapath.telemetry_failed` | `datapath.telemetry_failed` | The counters or ring are no longer readable; collect the daemon log and inspect the loaded object before the next reload. |
 | `datapath.stats` | `info` | datapath counters | `interval_ms`, `counters` | — | — | — |
 | `datapath.event` | `warn` | datapath event | `event_type`, `pid`, `pname`, `outbound`, `l4proto`, `sip`, `dip`, `sport`, `dport`, `monotonic_ns` | `datapath.event` | `datapath.event` | Inspect the named kernel event and counter; repeated overflow or rebind events indicate map or epoch pressure. |

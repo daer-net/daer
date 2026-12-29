@@ -25,4 +25,6 @@ sudo systemctl enable --now daer
 
 After an upgrade, run `sudo systemctl restart daer`.
 
-[Deployment and troubleshooting](docs/how-to/deployment.md) · [CLI reference](docs/reference/cli.md) · [Build from source](docs/dev/build-and-run.md) · [AGPL-3.0](LICENSE)
+[Deployment and troubleshooting](docs/how-to/deployment.md) · [CLI reference](docs/reference/cli.md) · [Build from source](docs/dev/guides/build-and-run.md) · [AGPL-3.0](LICENSE)
+
+[Project governance](docs/governance.md)

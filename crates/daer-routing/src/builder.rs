@@ -843,7 +843,7 @@ mod tests {
                     "suffix includes the bare name"
                 );
                 assert!(table.matches("www.example.com"));
-                assert!(table.patterns().iter().any(|p| p.as_ref() == "example.com"));
+                assert!(table.iter_spellings().any(|p| p == "example.com"));
             }
             other => panic!("expected a domain table, got {other:?}"),
         }
@@ -878,12 +878,7 @@ mod tests {
                     !table.matches("sub.exact.example.com"),
                     "= must not match a subdomain"
                 );
-                assert!(
-                    table
-                        .patterns()
-                        .iter()
-                        .any(|p| p.as_ref() == "=exact.example.com")
-                );
+                assert!(table.iter_spellings().any(|p| p == "=exact.example.com"));
             }
             other => panic!("expected a domain table, got {other:?}"),
         }

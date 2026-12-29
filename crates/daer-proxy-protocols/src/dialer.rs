@@ -58,10 +58,7 @@ impl ProxyDialer {
     ) -> Result<Self, ProxyProtocolError> {
         use daer_config::NodeEndpoint;
 
-        // Parse and support are different questions, and `NodeEndpoint::from_link` answers only
-        // the first on purpose: a subscription's unusable link must still enter the pool so the
-        // generation builder can report it by name. A *dialer* is the second question, so it
-        // validates first — and the refusal names the field.
+        // URI parsing alone gives no guarantee that a transport can be built.
         endpoint
             .validate()
             .map_err(ProxyProtocolError::UnsupportedLink)?;
@@ -157,9 +154,6 @@ impl ProxyDialer {
                     "a socks5/http node is a netune connector, not a proxy protocol".to_owned(),
                 ))
             }
-            NodeEndpoint::Unsupported { scheme, .. } => Err(ProxyProtocolError::UnsupportedLink(
-                format!("unsupported proxy protocol scheme {scheme:?}"),
-            )),
         }
     }
 
@@ -295,12 +289,17 @@ pub(crate) fn security_of(
 
     match security {
         SecurityConfig::None {} => Ok(Security::None),
-        SecurityConfig::Tls(tls) => Ok(Security::Tls(crate::security::tls::TlsParams {
-            server_name: tls.sni.clone(),
-            allow_insecure: tls.allow_insecure,
-            alpn: tls.alpn.clone(),
-            fingerprint: tls.fingerprint.clone(),
-        })),
+        SecurityConfig::Tls(tls) => {
+            if tls.fingerprint.is_some() {
+                crate::security::tls::resolve_profile(tls.fingerprint.as_deref())?;
+            }
+            Ok(Security::Tls(crate::security::tls::TlsParams {
+                server_name: tls.sni.clone(),
+                allow_insecure: tls.allow_insecure,
+                alpn: tls.alpn.clone(),
+                fingerprint: tls.fingerprint.clone(),
+            }))
+        }
         SecurityConfig::Reality(reality) => {
             let public_key = crate::reality::decode_public_key(&reality.public_key)
                 .map_err(ProxyProtocolError::UnsupportedLink)?;

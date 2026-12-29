@@ -2,8 +2,8 @@
 
 This is the project's test strategy: what each layer is for, where a test belongs, how it is
 run, and which gate makes it non-optional. It is the project-specific companion to the neutral
-[ADR-0007](../adr/0007-verification.md) rule that a test which cannot fail is a liability, and
-it is recorded as [ADR-0052](../adr/0052-layered-test-architecture.md).
+[ADR-0007](../../adr/0007-verification.md) rule that a test which cannot fail is a liability, and
+it is recorded as [ADR-0052](../../adr/0052-layered-test-architecture.md).
 
 The short version: **nextest selects the layer, the root harness owns external tests, the
 crate owns its unit tests, and every skip has an owner.**
@@ -163,7 +163,7 @@ Every test that claims a data path or a contract must name its **falsifier**:
    passes, the fixture is broken and the test reports that, not a green tick.
 
 A test that starts a fixture and then asks the fixture for its own answer is not evidence. This
-is the failure mode [ADR-0007](../adr/0007-verification.md) records: the old transparent test
+is the failure mode [ADR-0007](../../adr/0007-verification.md) records: the old transparent test
 started an origin that answered `hello` and asserted `hello`, so it passed with no daemon and no
 redirect rule.
 
@@ -208,6 +208,9 @@ cargo xtask e2e kernel   # verifier, TCX, cgroup v2 pname hooks, and in-kernel d
 cargo xtask e2e ingress  # transparent TCP/UDP4/UDP6, private ingress lifecycle, DHCP, cli_live, SIGHUP
 cargo xtask e2e          # both gates in order
 ```
+
+With KVM access, `cargo xtask e2e vm` runs both gates in an offline guest.
+See [the guest requirements](cross-repository-debugging.md#offline-privileged-gates).
 
 The underlying raw commands (the exact equivalent of the privileged CI jobs) are:
 
@@ -270,15 +273,15 @@ the commands there are the precise local equivalents of the CI jobs. Host prepar
 
 ## 7. CI mapping
 
-[CI](../../.github/workflows/ci.yml) runs on pull requests, pushes to main and
-manual dispatch. [Release](../../.github/workflows/release.yml) calls CI on
-the candidate commit. CI calls [Security](../../.github/workflows/security.yml)
+[CI](../../../.github/workflows/ci.yml) runs on pull requests, pushes to main and
+manual dispatch. [Release](../../../.github/workflows/release.yml) calls CI on
+the candidate commit. CI calls [Security](../../../.github/workflows/security.yml)
 once per run, so both paths enforce the same dependency policy.
 Security also runs independently on Mondays at 03:17 UTC and on manual dispatch.
 Reproduce the policy check with `cargo deny --locked --all-features check`.
 The workflow installs the checksummed cargo-deny binary directly.
 
-External actions use full commit IDs. [Dependabot](../../.github/dependabot.yml)
+External actions use full commit IDs. [Dependabot](../../../.github/dependabot.yml)
 groups action updates weekly. Review tool versions and checksums in shell steps
 separately when upgrading the fixtures.
 
@@ -294,12 +297,12 @@ separately when upgrading the fixtures.
 | `ebpf-object` | L3 | the built object satisfies the ABI and the unprivileged preflight |
 
 A green `test` job alone is not a delivery claim. The release gate remains
-[Production Readiness](production-readiness.md).
+[Production Readiness](../production-readiness.md).
 
 ### Protocol reference servers
 
 The protocol gate selects every non-ignored test whose module starts with
-`protocols_`. Add new protocol modules to [the E2E harness](../../tests/e2e/main.rs)
+`protocols_`. Add new protocol modules to [the E2E harness](../../../tests/e2e/main.rs)
 with that prefix. Reserve explicit ignores for cases that require a separate lab,
 network or site credentials. Install Xray and Hysteria on `PATH` or set
 `XRAY_BIN` and `HYSTERIA_BIN`. The fixtures also use OpenSSL and iproute2.
@@ -314,17 +317,17 @@ cargo nextest run -p daer-tests --locked --profile ci --no-capture --no-tests fa
 
 Manual dispatch builds and tests both architectures without publishing. Only a
 push of the matching version tag can publish. Before tagging, put the candidate
-first in the [changelog](../../CHANGELOG.md) and update the
-[baseline digests](../../tests/fixtures/previous-release.sha256) from the
+first in the [changelog](../../../CHANGELOG.md) and update the
+[baseline digests](../../../tests/fixtures/previous-release.sha256) from the
 previous stable release. Check both architecture archives against its published
 SHA256SUMS. The workflow checks the filenames against the changelog and verifies
 the downloaded bytes before installing them on disposable VMs.
 
 The x86_64 build runs `bash tests/fixtures/drb-budget.sh`. The
-[fixture](../../tests/fixtures/drb-budget.sh) verifies a pinned geosite snapshot,
+[fixture](../../../tests/fixtures/drb-budget.sh) verifies a pinned geosite snapshot,
 extracts the CN rules and compiles them with the candidate daer-drb. When updating
 the dataset, review the domain count, positive and negative probes and budgets in
-[the integration suite](../../tests/integration/routing_artifact_budget.rs).
+[the integration suite](../../../tests/integration/routing_artifact_budget.rs).
 A missing corpus, empty test selection, incorrect match, oversized archive or
 exceeded timing budget fails the job. Timing uses the median of five samples.
 These limits detect large regressions. Measure sustained throughput and tail
@@ -364,12 +367,12 @@ be the softened claim ADR-0007 exists to prevent.
 5. Run `cargo nextest run --workspace -E 'binary(integration)'`; the architecture test checks the
    new ignore reason and harness location. If the test needs privilege, add its module or exact
    name to the matching CI job's `e2e` command.
-6. If the test changes a system invariant, update `docs/dev/invariants.md` and the ADR that
+6. If the test changes a system invariant, update `docs/dev/standards/registry.md` and the ADR that
    owns it.
 
 ## QUIC fallback experiment
 
-[ADR-0059](../adr/0059-datagram-admission.md) records the measurements. This optional
+[ADR-0059](../../adr/0059-datagram-admission.md) records the measurements. This optional
 browser experiment isolates client behavior from the privileged ingress tests.
 It uses Chrome, OpenSSL, Python 3.11 or later and aioquic. Run it as an ordinary
 user on a machine with IPv4 and IPv6 loopback.
@@ -405,7 +408,7 @@ pass condition.
 
 ## UDP rejection through the real redirect
 
-The `e2e-ingress` job and `cargo xtask e2e ingress` run [the isolated fixture](../../tests/fixtures/udp_feedback.sh).
+The `e2e-ingress` job and `cargo xtask e2e ingress` run [the isolated fixture](../../../tests/fixtures/udp_feedback.sh).
 After building the daemon, object and E2E binary, pass the executable printed by
 `cargo test --test e2e --no-run` as the sole argument to
 `sudo sh tests/fixtures/udp_feedback.sh`. Use a disposable Linux runner with
@@ -436,7 +439,7 @@ timeout 90 python3 tests/fixtures/quic_fallback.py --host 192.0.2.2 --redirect r
 The origin keeps UDP/443 bound for both arms. Any UDP delivery there fails
 the experiment. Check one protocol denial per trial in the daemon debug log
 to rule out a browser that skipped UDP. NetLog must show a UDP refusal only
-in the active arm. [ADR-0060](../adr/0060-udp-rejection-feedback.md) records the results.
+in the active arm. [ADR-0060](../../adr/0060-udp-rejection-feedback.md) records the results.
 
 ## Automated service acceptance
 
@@ -444,7 +447,7 @@ The readiness fixture also runs a client as UID 65534. The delegated group can
 query the admin socket. Dropping the group must prevent that query, and even
 a group member must be denied the full status socket.
 
-Build the daemon and object, then run the [disposable lab](../../tests/fixtures/delivery.sh)
+Build the daemon and object, then run the [disposable lab](../../../tests/fixtures/delivery.sh)
 on a dedicated Linux runner with BTF, TCX, cgroup v2, Xray, Python 3.10+, iproute2,
 bpftool, curl, util-linux, coreutils and nftables. The fixture creates private mount,
 network and PID namespaces. Kernel BPF and cgroup operations still require host
@@ -464,8 +467,8 @@ selected lab node and clean bidirectional completion. A further 300 requests
 exercise recovery before the SIGKILL and topology comparison. The DNS matrix
 also checks three port conflicts and one successful start.
 
-The [release workflow](../../.github/workflows/release.yml) requires CI before
-packaging. A fresh hosted VM per architecture runs the [lifecycle fixture](../../tests/fixtures/lifecycle.sh)
+The [release workflow](../../../.github/workflows/release.yml) requires CI before
+packaging. A fresh hosted VM per architecture runs the [lifecycle fixture](../../../tests/fixtures/lifecycle.sh)
 with a baseline and candidate archive. It writes system directories and requires
 a disposable VM. The candidate comes from the verified build job. For offline
 installation use `scripts/install.sh --archive FILE SHA256` with the expected digest
@@ -474,14 +477,14 @@ the publisher's identity.
 
 ### Load and soak
 
-The [lab](../../tests/fixtures/delivery.sh) accepts `--sample` for one minute
+The [lab](../../../tests/fixtures/delivery.sh) accepts `--sample` for one minute
 or `--soak` for 24 hours after the burst. Each adds one local Vision exchange
 per second and a quiet drain. CI runs the minute sample. The long synthetic
 run checks repeatability on a dedicated machine. Its workload cannot qualify a
 site with a different traffic mix.
 
 For the site gate, warm the daemon, stop requests and allow sessions to expire.
-Run the [observer](../../scripts/soak.py) on the disposable target with a
+Run the [observer](../../../scripts/soak.py) on the disposable target with a
 separate representative traffic generator. Begin traffic after the baseline
 appears, and stop at the drain message. Replace the example RSS, file descriptor
 and retained growth limits with budgets set before testing.
@@ -499,13 +502,13 @@ alongside the output. A map ID identifies the map, not its occupancy.
 Current process ceilings are 4,096 supervised TCP flows, 1,024 default UDP
 peers, 256 pending datagram sends or local replies combined, and 256 workers
 per explicit DNS transport. TCP DNS frame reads and writes have 30-second
-deadlines. The [readiness fixture](../../tests/fixtures/readiness.py) disables
+deadlines. The [readiness fixture](../../../tests/fixtures/readiness.py) disables
 state-file publication, fills DNS TCP slots, checks UDP service and a queued TCP
 query, then checks recovery, the saturation event and a client bundle. The
-[burst fixture](../../tests/fixtures/delivery_lab.py) reports completed requests
+[burst fixture](../../../tests/fixtures/delivery_lab.py) reports completed requests
 per second and nearest-rank p50, p95 and p99 request times. It checks that TCP
 flows, UDP sessions and UDP and DNS worker sets drain. See the
-[status fields](../how-to/diagnostics.md) for interpretation.
+[status fields](../../how-to/diagnostics.md) for interpretation.
 
 The private JSON event log retains
 a current and a previous file of at most 16 MiB each.

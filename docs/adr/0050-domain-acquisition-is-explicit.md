@@ -13,7 +13,7 @@ superseded_by: []
 - Status: Accepted
 - Date: 2026-11-13
 - Deciders: daer maintainers
-- Related: [ADR-0011](0011-partitioned-kernel-routing.md), [ADR-0012](0012-optional-fake-ip-ebpf.md), [ADR-0051](0051-datagram-relay-is-transport-only.md)
+- Related: [ADR-0011](0011-partitioned-kernel-routing.md), [ADR-0012](0012-optional-fake-ip-ebpf.md), [ADR-0051](0051-datagram-relay-is-transport-only.md), [ADR-0065](0065-sniff-dial-authority.md)
 
 ## Context
 

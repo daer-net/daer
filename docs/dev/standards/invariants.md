@@ -41,7 +41,7 @@ A rule may be elevated to a **System Invariant** if and only if it satisfies all
 
 This suite defines invariant policy, not any repository's invariant registry.
 
-1. **Project Registry**: A repository records its ratified invariants in a project-level registry (for example `docs/dev/invariants.md`) and in the ratifying ADRs. Those documents are product-specific and are intentionally not part of this neutral suite.
+1. **Project Registry**: A repository records its ratified invariants in a project-level registry (for example `docs/dev/standards/registry.md`) and in the ratifying ADRs. Those documents are product-specific and are intentionally not part of this neutral suite.
 2. **Single Definition Site**: Every `[INV-*]` tag has exactly one authoritative definition. Citations are not definitions; a citation may appear many times without creating another rule.
 3. **No Renumbering**: Once assigned, an invariant identifier is permanent. Retired invariants are marked superseded or deprecated in place; remaining identifiers are never renumbered.
 4. **In-Place Retirement**: When an invariant is replaced, link the successor ADR and preserve the discarded rule and its failure mode as negative knowledge. Do not delete the historical record merely because the rule no longer binds.

@@ -26,6 +26,7 @@ const CONFIG_STRUCTS: &[&str] = &[
     "Election",
     "Filter",
     "Node",
+    "LinkOptions",
     // The per-protocol node tables (ADR-0028/ADR-0029/ADR-0030). Each is a layer's own surface,
     // so a key here either reaches a dialer or must not exist — the same rule `Node` follows.
     "VlessNode",
@@ -195,8 +196,10 @@ fn every_configuration_key_has_a_consumer() {
     // socket mark internal rather than a configuration key. ADR-0054 added `Dns.intercept`.
     // Hardening added `Config.dial_timeout`, `Config.tcp_keepalive`, `Election.failure_threshold`,
     // and `Election.cooldown`. ADR-0057 added `Election.default`.
+    // ADR-0062 adds Node.link_options and the URI transport flags.
+    // ADR-0065 adds SniffConfig.override_destination.
     assert_eq!(
-        total, 134,
-        "expected exactly 134 configuration fields to be verified"
+        total, 139,
+        "expected exactly 139 configuration fields to be verified"
     );
 }

@@ -17,8 +17,6 @@ use daer_primitives::SelectionPolicy;
 use crate::alive::{AliveDialerSet, CooldownOutcome, DialerId, NotifyOutcome};
 use crate::dialer::Dialer;
 use crate::error::OutboundError;
-use crate::filter::FilterSet;
-use crate::property::Property;
 
 #[derive(Debug)]
 pub struct ElectionRuntime {
@@ -36,20 +34,23 @@ impl ElectionRuntime {
         policy: SelectionPolicy,
         tolerance: TimeSpan,
         dialers: Vec<Dialer>,
+        mode: daer_config::ProbeMode,
     ) -> Self {
         let index = dialers
             .iter()
             .enumerate()
             .map(|(position, dialer)| (dialer.id(), position))
             .collect();
-        let alive = AliveDialerSet::presuming_alive(
-            policy,
-            tolerance,
-            dialers
-                .iter()
-                .map(|dialer| (dialer.id(), dialer.offset()))
-                .collect(),
-        );
+        let members = dialers
+            .iter()
+            .map(|dialer| (dialer.id(), dialer.offset()))
+            .collect();
+        let alive = match mode {
+            daer_config::ProbeMode::Server => {
+                AliveDialerSet::presuming_alive(policy, tolerance, members)
+            }
+            daer_config::ProbeMode::Url => AliveDialerSet::new(policy, tolerance, members),
+        };
         Self {
             name: name.into(),
             policy,
@@ -59,24 +60,30 @@ impl ElectionRuntime {
         }
     }
 
+    #[cfg(test)]
     /// Applies `filters` to `properties` and builds the election runtime.
     pub fn from_properties(
         name: impl Into<String>,
         policy: SelectionPolicy,
         tolerance: TimeSpan,
-        properties: Vec<Property>,
-        filters: &FilterSet,
+        properties: Vec<crate::Property>,
+        filters: &crate::filter::FilterSet,
     ) -> Self {
         let mut dialers = Vec::with_capacity(properties.len());
         for property in properties {
-            let Some(annotation) = filters.matches(&property.name, &property.subscription_name)
-            else {
+            let Some(annotation) = filters.matches(&property) else {
                 continue;
             };
             let id = DialerId(dialers.len() as u64);
             dialers.push(Dialer::new(id, property, annotation.add_latency));
         }
-        Self::new(name, policy, tolerance, dialers)
+        Self::new(
+            name,
+            policy,
+            tolerance,
+            dialers,
+            daer_config::ProbeMode::Server,
+        )
     }
 
     /// Configures passive failure cooldown thresholds for candidates in this election.
@@ -132,6 +139,12 @@ impl ElectionRuntime {
     #[must_use]
     pub fn is_alive(&self, id: DialerId) -> Option<bool> {
         self.alive.is_alive(id)
+    }
+
+    /// Whether at least one candidate has not yet received a health probe sample.
+    #[must_use]
+    pub fn has_unprobed(&self) -> bool {
+        self.dialers.iter().any(|dialer| !dialer.has_been_probed())
     }
 
     /// Applies one probe result: updates the node's history, then the alive set
@@ -204,13 +217,21 @@ mod tests {
                 Dialer::new(DialerId(position as u64), property, ms(*offset))
             })
             .collect();
-        ElectionRuntime::new("g", policy, TimeSpan::ZERO, dialers)
+        ElectionRuntime::new(
+            "g",
+            policy,
+            TimeSpan::ZERO,
+            dialers,
+            daer_config::ProbeMode::Server,
+        )
     }
 
     fn property(name: &str, subscription_name: &str) -> Property {
         Property {
             name: name.to_owned(),
+            remark: String::new(),
             address: String::new(),
+            server: String::new(),
             protocol: crate::property::Protocol::Direct,
             udp: false,
             subscription_name: subscription_name.to_owned(),

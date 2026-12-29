@@ -195,7 +195,7 @@ depend on routing or outbound vocabulary (INV-RELAY-01). CLI errors print as
 
 ### 8. Post-bug review is a CI-enforced loop
 
-Incident records move to `docs/dev/incidents/` with a schema:
+Incident records move to `docs/dev/postmortems/` with a schema:
 
 - id, title, status, date, affected versions;
 - a detection **signal** (event code and/or counter);

@@ -20,21 +20,21 @@
 - **Mechanisms Over Exhortations**: Rely on Rust compiler typestates, private encapsulation, and automated tests to guarantee invariants. Never rely on natural-language comments alone.
 - **Falsifiable Verification ([INV-VERIFY-01])**: Every test asserting datapath correctness must name its falsifier and carry negative controls (ADR-0007). A test that cannot fail is a liability.
 - **Zero Unwired Keys**: Every accepted configuration key must be consumed by the daemon or rejected by schema validation (ADR-0006). Enforced by native Rust test `daer-config::tests::config_keys`.
-- **Atomic Verification**: Always verify code changes with `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --bins`, `cargo nextest run --workspace` and `cargo test --workspace --doc` before declaring tasks complete. External tests live in the root `tests/` harness; see `docs/dev/testing.md`.
+- **Atomic Verification**: Always verify code changes with `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --bins`, `cargo nextest run --workspace` and `cargo test --workspace --doc` before declaring tasks complete. External tests live in the root `tests/` harness; see `docs/dev/guides/testing.md`.
 
 ## 4. On-Demand Standards Routing
 Do not guess repository rules or rely on unverified assumptions. Consult authoritative specifications as needed:
-- Documentation Standards & Taxonomy: `docs/dev/standards/taxonomy.md`
+- Documentation Standards & Taxonomy: `docs/dev/standards/documentation.md`
 - Engineering Standards Suite: `docs/dev/standards/README.md`
   - Workspace Architecture & Boundaries: `docs/dev/standards/architecture.md`
   - Invariant & Constraint Policy: `docs/dev/standards/invariants.md`
-  - Project Invariant Registry: `docs/dev/invariants.md`
-  - Test Architecture & Layered Runner: `docs/dev/testing.md`
+  - Project Invariant Registry: `docs/dev/standards/registry.md`
+  - Test Architecture & Layered Runner: `docs/dev/guides/testing.md`
   - Testing & Verification Policy: `docs/adr/0007-verification.md`
   - Markdown & Hyperlink Style: `docs/dev/standards/style.md`
   - Architectural Decision Records: `docs/dev/standards/adr.md`
 - Architecture Decision Records Index: `docs/adr/index.md`
-- Build, Run & Verification: `docs/dev/build-and-run.md`
+- Build, Run & Verification: `docs/dev/guides/build-and-run.md`
 - Operator Guides & Deployment: `docs/how-to/deployment.md`
 - Reference & Configuration: `docs/reference/configuration.md`
 - Architecture Explanation: `docs/explanation/architecture-overview.md`

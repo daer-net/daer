@@ -40,6 +40,7 @@
 //! allocate; lookup does not.
 
 use std::fmt;
+use std::sync::Arc;
 
 use daer_rule_ast::is_valid_domain_char;
 
@@ -74,32 +75,54 @@ struct Record {
     flags: u8,
 }
 
-/// A compiled set of domain patterns.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DomainTable {
-    /// How this table was written, for diagnostics: the accepted pattern spellings in the order
-    /// they were declared. Suffix patterns keep their leading dot so a report reads back as the
-    /// operator wrote it.
-    patterns: Vec<Box<str>>,
+/// Backing storage shared across [`DomainTable`] clones.
+///
+/// The table is immutable after construction and holds only the sorted record header array
+/// and one contiguous UTF-8 arena — never a materialized `Vec<Box<str>>` of diagnostic
+/// spellings (ADR-0032, ADR-0067).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DomainTableInner {
     /// Records in reversed-label sort order.
     records: Vec<Record>,
-    /// Every key, concatenated.
+    /// Every reversed-label key, concatenated.
     arena: Vec<u8>,
+    /// Total logical rules across `records` (each set flag bit counts as one rule).
+    rule_count: usize,
 }
+
+/// A compiled, immutable, `Arc`-shared set of domain patterns.
+///
+/// Cloning is an `O(1)` atomic reference-count increment: a [`crate::DrbSet`] decoded once
+/// into the provider pool is shared verbatim across routing match sets and configuration
+/// generations without copying any keys (ADR-0067).
+#[derive(Debug, Clone, Default)]
+pub struct DomainTable {
+    inner: Option<Arc<DomainTableInner>>,
+}
+
+impl PartialEq for DomainTable {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right) || left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DomainTable {}
 
 impl DomainTable {
     /// Compiles patterns written as the routing vocabulary.
     ///
-    /// Each entry is `kind: value` (`full:` / `suffix:`), or a bare name read as a suffix — the
-    /// same fallback the rule text reader uses, so `domain(example.com)` and `suffix: example.com`
-    /// mean the same thing.
+    /// Each entry is `=name` (exact), `.name` (subdomains only), or a bare name read as a
+    /// suffix — the same spelling the rule text reader uses.
     ///
     /// Rejected patterns are reported through `warnings` and not applied. A pattern the matcher
     /// cannot represent is a rule that would never fire, so it must be visible rather than
     /// silently dropped.
     pub fn compile(patterns: &[&str], warnings: &mut Vec<String>) -> Self {
         let mut accepted: Vec<(String, u8)> = Vec::with_capacity(patterns.len());
-        let mut declared: Vec<Box<str>> = Vec::with_capacity(patterns.len());
 
         for pattern in patterns {
             let text = pattern.trim();
@@ -154,62 +177,27 @@ impl DomainTable {
                 ));
                 continue;
             }
-            declared.push(text.into());
             accepted.push((lowered, flag));
         }
 
-        let mut table = Self {
-            patterns: declared,
-            ..Self::default()
-        };
-        table.build(accepted);
-        // Derive the diagnostic spelling from the built table rather than from the input, so a
-        // table spells rules canonically (bare / `.suffix` / `=exact`) no matter how they were
-        // written, and equals the one `decode` reconstructs from its own bytes (ADR-0036).
-        table.patterns = table
-            .iter_rules()
-            .map(|(value, scope)| {
-                let spelling = match scope {
-                    None => format!("={value}"),
-                    Some(scope) => format!("{}{value}", scope.marker()),
-                };
-                spelling.into_boxed_str()
-            })
-            .collect();
-        table
+        Self::from_entries(accepted)
     }
 
-    /// Builds directly from classified patterns. Used by the DRB decoder, which already knows
+    /// Builds directly from classified patterns. Used by the DRB compiler, which already knows
     /// each key's flags.
     pub(crate) fn from_classified(mut entries: Vec<(String, u8)>) -> Self {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut table = Self::default();
-        table.build(entries);
-        // Derive the diagnostic spelling from the built table rather than from the input, so a
-        // table equals the one `decode` reconstructs from its own bytes.
-        table.patterns = table
-            .iter_rules()
-            .map(|(value, scope)| {
-                let spelling = match scope {
-                    None => format!("={value}"),
-                    Some(scope) => format!("{}{value}", scope.marker()),
-                };
-                spelling.into_boxed_str()
-            })
-            .collect();
-        table
+        Self::from_entries(entries)
     }
 
-    fn build(&mut self, entries: Vec<(String, u8)>) {
+    fn from_entries(entries: Vec<(String, u8)>) -> Self {
         // 1. Group by reversed-label key, merging predicates that name the same key.
         let mut by_key: std::collections::BTreeMap<String, u8> = std::collections::BTreeMap::new();
         for (value, flag) in entries {
             if value.is_empty() {
                 continue;
             }
-            let mut labels: Vec<&str> = value.split('.').collect();
-            labels.reverse();
-            *by_key.entry(labels.join(".")).or_insert(0) |= flag;
+            *by_key.entry(reverse_labels(&value)).or_insert(0) |= flag;
         }
 
         // 2. Drop every record that an enclosing self-and-subdomains suffix already answers.
@@ -219,6 +207,7 @@ impl DomainTable {
         // rule a broader rule already covers.
         let mut kept: Vec<(String, u8)> = Vec::with_capacity(by_key.len());
         let mut covering: Option<(String, bool)> = None;
+        let mut arena_bytes = 0usize;
         for (key, flag) in by_key {
             if let Some((suffix_key, include_self)) = &covering
                 && is_under(&key, suffix_key, *include_self)
@@ -233,54 +222,78 @@ impl DomainTable {
             } else {
                 None
             };
+            arena_bytes += key.len();
             kept.push((key, flag));
+        }
+
+        if kept.is_empty() {
+            return Self::default();
         }
 
         // 3. Pack the keys into one arena, preserving sort order so front-coding applies.
         let mut records = Vec::with_capacity(kept.len());
-        let mut arena = Vec::new();
+        let mut arena = Vec::with_capacity(arena_bytes);
+        let mut rule_count = 0usize;
         for (key, flag) in kept {
             let offset = arena.len() as u32;
             let len = key.len() as u32;
             arena.extend_from_slice(key.as_bytes());
+            rule_count += flag_rule_count(flag);
             records.push(Record {
                 offset,
                 len,
                 flags: flag,
             });
         }
-        self.records = records;
-        self.arena = arena;
+        Self {
+            inner: Some(Arc::new(DomainTableInner {
+                records,
+                arena,
+                rule_count,
+            })),
+        }
     }
 
-    fn key_of(&self, record: &Record) -> &str {
+    fn key_of<'a>(inner: &'a DomainTableInner, record: &Record) -> &'a str {
         let start = record.offset as usize;
         let end = start + record.len as usize;
-        std::str::from_utf8(&self.arena[start..end]).expect("keys were UTF-8 when stored")
+        std::str::from_utf8(&inner.arena[start..end]).expect("keys were UTF-8 when stored")
     }
 
-    fn find(&self, key: &str) -> Option<&Record> {
-        self.records
-            .binary_search_by(|record| self.key_of(record).cmp(key))
+    fn find<'a>(inner: &'a DomainTableInner, key: &str) -> Option<&'a Record> {
+        inner
+            .records
+            .binary_search_by(|record| Self::key_of(inner, record).cmp(key))
             .ok()
-            .map(|index| &self.records[index])
-    }
-
-    /// The patterns this table was built from, as written, for diagnostics.
-    #[must_use]
-    pub fn patterns(&self) -> &[Box<str>] {
-        &self.patterns
+            .map(|index| &inner.records[index])
     }
 
     /// How many keys the table holds after coverage pruning.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.inner.as_ref().map_or(0, |inner| inner.records.len())
+    }
+
+    /// How many logical rules the table holds (a key carrying both `=` and suffix counts twice).
+    #[must_use]
+    pub fn rule_count(&self) -> usize {
+        self.inner.as_ref().map_or(0, |inner| inner.rule_count)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.inner.is_none()
+    }
+
+    /// Lazily yields canonical CRS v3 spellings (`=name`, `name`, `.name`) for diagnostics.
+    ///
+    /// Callers that only display a sample (such as `daer route --why`) take the first few
+    /// entries without materializing hundreds of thousands of strings at load time.
+    pub fn iter_spellings(&self) -> impl Iterator<Item = String> + '_ {
+        self.iter_rules().map(|(value, scope)| match scope {
+            None => format!("={value}"),
+            Some(scope) => format!("{}{value}", scope.marker()),
+        })
     }
 
     /// Whether `domain` matches any pattern in this table.
@@ -289,9 +302,9 @@ impl DomainTable {
     /// name.
     #[must_use]
     pub fn matches(&self, domain: &str) -> bool {
-        if self.records.is_empty() {
+        let Some(inner) = self.inner.as_deref() else {
             return false;
-        }
+        };
         let trimmed = domain.trim().trim_end_matches('.');
         if trimmed.is_empty() || trimmed.len() > MAX_KEY_LEN {
             return false;
@@ -329,7 +342,7 @@ impl DomainTable {
         let key = std::str::from_utf8(&buffer[..length]).expect("ASCII lowercasing keeps UTF-8");
 
         // The whole name: a `full` or a self-and-subdomains rule on it.
-        if let Some(record) = self.find(key)
+        if let Some(record) = Self::find(inner, key)
             && record.flags & (flags::FULL | flags::SUFFIX_SELF_AND_SUB) != 0
         {
             return true;
@@ -338,7 +351,7 @@ impl DomainTable {
         // Every shorter prefix is a candidate suffix: the first `i` labels, for `i` in
         // `1..labels`. That ends one byte before label `i` starts (dropping its separator).
         for &start in &starts[1..labels] {
-            if let Some(record) = self.find(&key[..start - 1])
+            if let Some(record) = Self::find(inner, &key[..start - 1])
                 && record.flags & (flags::SUFFIX_SELF_AND_SUB | flags::SUFFIX_SUB_ONLY) != 0
             {
                 return true;
@@ -352,19 +365,29 @@ impl DomainTable {
     /// `full` and suffix are distinguished; a key that is both is yielded twice, because they
     /// are two predicates even though they share a key.
     pub fn iter_rules(&self) -> impl Iterator<Item = (String, Option<SuffixScope>)> + '_ {
-        self.records.iter().flat_map(move |record| {
-            let value = reverse_labels(self.key_of(record));
-            let mut out: Vec<(String, Option<SuffixScope>)> = Vec::with_capacity(3);
+        let inner = self.inner.as_deref();
+        let records = inner.map_or(&[][..], |data| &data.records[..]);
+        records.iter().flat_map(move |record| {
+            let data = inner.expect("records are non-empty only when inner is Some");
+            let key = Self::key_of(data, record);
+            let mut scopes: [Option<Option<SuffixScope>>; 3] = [None; 3];
+            let mut count = 0usize;
             if record.flags & flags::FULL != 0 {
-                out.push((value.clone(), None));
+                scopes[count] = Some(None);
+                count += 1;
             }
             if record.flags & flags::SUFFIX_SELF_AND_SUB != 0 {
-                out.push((value.clone(), Some(SuffixScope::SelfAndSubdomains)));
+                scopes[count] = Some(Some(SuffixScope::SelfAndSubdomains));
+                count += 1;
             }
             if record.flags & flags::SUFFIX_SUB_ONLY != 0 {
-                out.push((value, Some(SuffixScope::SubdomainsOnly)));
+                scopes[count] = Some(Some(SuffixScope::SubdomainsOnly));
+                count += 1;
             }
-            out.into_iter()
+            (0..count).map(move |idx| {
+                let scope = scopes[idx].expect("scope index is within count");
+                (reverse_labels(key), scope)
+            })
         })
     }
 
@@ -373,10 +396,13 @@ impl DomainTable {
     /// `shared` is the byte count this key shares with the previous one; because the records are
     /// sorted, that prefix is always the predecessor's.
     pub(crate) fn encode_records(&self) -> (Vec<u8>, u32) {
+        let Some(inner) = self.inner.as_deref() else {
+            return (Vec::new(), 0);
+        };
         let mut out = Vec::new();
         let mut previous: &str = "";
-        for record in &self.records {
-            let key = self.key_of(record);
+        for record in &inner.records {
+            let key = Self::key_of(inner, record);
             let shared = common_prefix_len(previous, key);
             let suffix = &key[shared..];
             out.push(record.flags);
@@ -385,21 +411,32 @@ impl DomainTable {
             out.extend_from_slice(suffix.as_bytes());
             previous = key;
         }
-        let count = self.records.len() as u32;
+        let count = inner.records.len() as u32;
         (out, count)
     }
 
-    /// Rebuilds from the encoded record stream and the name that was stored with it.
+    /// Rebuilds directly into one contiguous arena from the front-coded record stream.
+    ///
+    /// Every key's shared prefix is copied from the previous key already sitting in `arena`
+    /// (`Vec::extend_from_within`), avoiding per-record heap allocations and eager diagnostic
+    /// string materialization (ADR-0067).
     pub(crate) fn decode_records(bytes: &[u8], count: usize) -> Result<Self, crate::drb::DrbError> {
         use crate::drb::DrbError;
 
+        if count == 0 {
+            return Ok(Self::default());
+        }
+
         // `count` comes from the artifact header and is untrusted: reserving it verbatim let a
         // four-byte header field request gigabytes before the loop below discovered the stream
-        // was short. Every record has a five-byte header, so the stream bounds the capacity.
+        // was short. Every record has a five-byte header, so the stream bounds both capacities.
         let mut records = Vec::with_capacity(count.min(bytes.len() / 5 + 1));
-        let mut arena: Vec<u8> = Vec::new();
+        let mut arena: Vec<u8> = Vec::with_capacity(bytes.len());
         let mut cur = bytes;
-        let mut previous = String::new();
+        let mut prev_start = 0usize;
+        let mut prev_len = 0usize;
+        let mut rule_count = 0usize;
+
         for _ in 0..count {
             if cur.len() < 5 {
                 return Err(DrbError::Truncated {
@@ -412,24 +449,37 @@ impl DomainTable {
             let shared = u16::from_le_bytes(cur[1..3].try_into().unwrap()) as usize;
             let suffix_len = u16::from_le_bytes(cur[3..5].try_into().unwrap()) as usize;
             cur = &cur[5..];
-            if shared > previous.len() || cur.len() < suffix_len {
+            if shared > prev_len || cur.len() < suffix_len {
                 return Err(DrbError::Truncated {
                     field: "domain record body",
                     needed: shared + suffix_len,
-                    available: previous.len() + cur.len(),
+                    available: prev_len + cur.len(),
                 });
             }
-            let mut key = String::with_capacity(shared + suffix_len);
-            key.push_str(&previous[..shared]);
-            key.push_str(
-                std::str::from_utf8(&cur[..suffix_len])
-                    .map_err(|_| DrbError::InvalidUtf8("domain label"))?,
-            );
+            let suffix = &cur[..suffix_len];
+            std::str::from_utf8(suffix).map_err(|_| DrbError::InvalidUtf8("domain label"))?;
+            if shared > 0 {
+                let prev = std::str::from_utf8(&arena[prev_start..prev_start + prev_len])
+                    .expect("previous key in arena is valid UTF-8");
+                if !prev.is_char_boundary(shared) {
+                    return Err(DrbError::InvalidUtf8("domain label"));
+                }
+            }
             cur = &cur[suffix_len..];
-            let offset = arena.len() as u32;
-            let len = key.len() as u32;
-            arena.extend_from_slice(key.as_bytes());
-            previous = key;
+
+            let start = arena.len();
+            let offset = u32::try_from(start)
+                .map_err(|_| DrbError::InvalidLayout("domain arena exceeds u32 offset"))?;
+            let total_len = shared + suffix_len;
+            let len = u32::try_from(total_len)
+                .map_err(|_| DrbError::InvalidLayout("domain key exceeds u32 length"))?;
+            if shared > 0 {
+                arena.extend_from_within(prev_start..prev_start + shared);
+            }
+            arena.extend_from_slice(suffix);
+            prev_start = start;
+            prev_len = total_len;
+            rule_count += flag_rule_count(flag);
             records.push(Record {
                 offset,
                 len,
@@ -437,23 +487,19 @@ impl DomainTable {
             });
         }
 
-        let mut table = Self {
-            patterns: Vec::new(),
-            records,
-            arena,
-        };
-        table.patterns = table
-            .iter_rules()
-            .map(|(value, scope)| {
-                let spelling = match scope {
-                    None => format!("={value}"),
-                    Some(scope) => format!("{}{value}", scope.marker()),
-                };
-                spelling.into_boxed_str()
-            })
-            .collect();
-        Ok(table)
+        Ok(Self {
+            inner: Some(Arc::new(DomainTableInner {
+                records,
+                arena,
+                rule_count,
+            })),
+        })
     }
+}
+
+fn flag_rule_count(flag: u8) -> usize {
+    (flag & (flags::FULL | flags::SUFFIX_SELF_AND_SUB | flags::SUFFIX_SUB_ONLY)).count_ones()
+        as usize
 }
 
 /// Whether `key` is `suffix_key` or descends from it in reversed-label order.
@@ -467,9 +513,14 @@ fn is_under(key: &str, suffix_key: &str, include_self: bool) -> bool {
 }
 
 fn reverse_labels(key: &str) -> String {
-    let mut labels: Vec<&str> = key.split('.').collect();
-    labels.reverse();
-    labels.join(".")
+    let mut out = String::with_capacity(key.len());
+    for (idx, label) in key.rsplit('.').enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        out.push_str(label);
+    }
+    out
 }
 
 fn common_prefix_len(a: &str, b: &str) -> usize {
@@ -478,7 +529,7 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 
 impl fmt::Display for DomainTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} domain pattern(s)", self.records.len())
+        write!(f, "{} domain pattern(s)", self.len())
     }
 }
 
@@ -618,5 +669,71 @@ mod tests {
         let t = table(&["example.com"]);
         let long = format!("{}.example.com", "a".repeat(600));
         assert!(!t.matches(&long));
+    }
+
+    #[test]
+    fn cloning_shares_backing_arena_and_empty_tables_are_canonical() {
+        let t = table(&["example.com", "=api.example.com", ".sub.other.org"]);
+        let cloned = t.clone();
+        assert!(
+            Arc::ptr_eq(
+                t.inner.as_ref().expect("non-empty"),
+                cloned.inner.as_ref().expect("non-empty")
+            ),
+            "cloning a DomainTable must be O(1) Arc sharing, never a deep copy"
+        );
+        assert_eq!(t, cloned);
+
+        // Negative control: empty compile and empty decode both normalize to `Default`.
+        let mut warnings = Vec::new();
+        assert_eq!(
+            DomainTable::compile(&[], &mut warnings),
+            DomainTable::default()
+        );
+        assert_eq!(
+            DomainTable::decode_records(&[], 0).expect("empty decode"),
+            DomainTable::default()
+        );
+    }
+
+    #[test]
+    fn iter_spellings_and_rule_count_match_logical_rules() {
+        let t = table(&["=example.com", "example.com", ".corp.test"]);
+        assert_eq!(t.len(), 2, "two distinct keys");
+        assert_eq!(t.rule_count(), 3, "three logical rules");
+        let spellings: Vec<String> = t.iter_spellings().collect();
+        assert_eq!(spellings.len(), t.rule_count());
+        assert!(
+            spellings.contains(&"=example.com".to_owned()),
+            "{spellings:?}"
+        );
+        assert!(
+            spellings.contains(&"example.com".to_owned()),
+            "{spellings:?}"
+        );
+        assert!(
+            spellings.contains(&".corp.test".to_owned()),
+            "{spellings:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_shared_prefix_splitting_utf8_character() {
+        // First key is valid multi-byte UTF-8 ("é", 2 bytes); second claims shared=1, which
+        // splits the UTF-8 sequence. Must fail cleanly rather than corrupting the arena.
+        let mut stream = Vec::new();
+        let first = "é".as_bytes();
+        stream.push(flags::FULL);
+        stream.extend_from_slice(&0u16.to_le_bytes());
+        stream.extend_from_slice(&(first.len() as u16).to_le_bytes());
+        stream.extend_from_slice(first);
+
+        stream.push(flags::FULL);
+        stream.extend_from_slice(&1u16.to_le_bytes());
+        stream.extend_from_slice(&1u16.to_le_bytes());
+        stream.push(b'a');
+
+        let err = DomainTable::decode_records(&stream, 2).expect_err("split UTF-8 must fail");
+        assert!(matches!(err, crate::drb::DrbError::InvalidUtf8(_)), "{err}");
     }
 }

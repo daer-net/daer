@@ -438,10 +438,22 @@ fn probe_text(probe: Option<&serde_json::Value>) -> String {
         .get("mode")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("server");
-    match probe.get("url").and_then(serde_json::Value::as_str) {
+    let mut text = match probe.get("url").and_then(serde_json::Value::as_str) {
         Some(url) => format!("{mode} {url}"),
         None => mode.to_owned(),
+    };
+    if mode == "url" {
+        let udp_dns: Vec<&str> = probe
+            .get("udp-dns")
+            .or_else(|| probe.get("udp_dns"))
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        if !udp_dns.is_empty() {
+            text.push_str(&format!(" + udp-dns {}", udp_dns.join(",")));
+        }
     }
+    text
 }
 
 pub(crate) fn election_mode_badge(
@@ -727,5 +739,34 @@ mod tests {
         let readme = std::fs::read_to_string(path.join("README.txt")).expect("readme");
         assert!(readme.contains("credentials"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_text_displays_url_udp_dns_requirement_without_cluttering_server_mode() {
+        let url_with_udp = serde_json::json!({
+            "mode": "url",
+            "url": "https://cp.cloudflare.com/generate_204",
+            "udp-dns": ["1.1.1.1:53", "8.8.8.8:53"],
+        });
+        assert_eq!(
+            probe_text(Some(&url_with_udp)),
+            "url https://cp.cloudflare.com/generate_204 + udp-dns 1.1.1.1:53,8.8.8.8:53"
+        );
+
+        let url_only = serde_json::json!({
+            "mode": "url",
+            "url": "https://cp.cloudflare.com/generate_204",
+            "udp-dns": [],
+        });
+        assert_eq!(
+            probe_text(Some(&url_only)),
+            "url https://cp.cloudflare.com/generate_204"
+        );
+
+        let server = serde_json::json!({
+            "mode": "server",
+            "udp-dns": ["1.1.1.1:53"],
+        });
+        assert_eq!(probe_text(Some(&server)), "server");
     }
 }

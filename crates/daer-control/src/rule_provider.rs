@@ -234,29 +234,111 @@ pub async fn resolve_rule_providers_with(
     timeout: Duration,
     socket_config: SocketConfig,
 ) -> RuleProviderResolution {
+    resolve_provider_list_with(
+        &config.rule_provider,
+        config_directory,
+        timeout,
+        socket_config,
+    )
+    .await
+}
+
+/// Resolves a slice of `[[rule-set]]` declarations concurrently while preserving declaration
+/// order in [`RuleProviderResolution::providers`].
+///
+/// Split from [`resolve_rule_providers_with`] so [`crate::load::load_resolved_with_socket_config`]
+/// can overlap rule-provider decoding with subscription resolution.
+pub(crate) async fn resolve_provider_list_with(
+    providers: &[RuleProvider],
+    config_directory: &Path,
+    timeout: Duration,
+    socket_config: SocketConfig,
+) -> RuleProviderResolution {
     let mut resolution = RuleProviderResolution::default();
-    if config.rule_provider.is_empty() {
+    if providers.is_empty() {
         return resolution;
     }
 
     let cache_dir = cache_directory();
-    let _ = fs::create_dir_all(&cache_dir);
+    if providers
+        .iter()
+        .any(|provider| provider.provider_type == ProviderType::Http)
+    {
+        let _ = fs::create_dir_all(&cache_dir);
+    }
+
+    let mut ordered: Vec<(ResolvedRuleProvider, Option<DrbSet>)> = if providers.len() == 1 {
+        vec![
+            resolve_single_provider(
+                providers[0].clone(),
+                config_directory.to_path_buf(),
+                cache_dir,
+                timeout,
+                socket_config,
+            )
+            .await,
+        ]
+    } else {
+        let mut set = tokio::task::JoinSet::new();
+        for (index, provider) in providers.iter().cloned().enumerate() {
+            let config_dir = config_directory.to_path_buf();
+            let cache_dir = cache_dir.clone();
+            let socket_config = socket_config.clone();
+            set.spawn(async move {
+                let outcome = resolve_single_provider(
+                    provider,
+                    config_dir,
+                    cache_dir,
+                    timeout,
+                    socket_config,
+                )
+                .await;
+                (index, outcome)
+            });
+        }
+        let mut slots: Vec<Option<(ResolvedRuleProvider, Option<DrbSet>)>> =
+            std::iter::repeat_with(|| None)
+                .take(providers.len())
+                .collect();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((index, outcome)) = joined {
+                slots[index] = Some(outcome);
+            }
+        }
+        slots.into_iter().flatten().collect()
+    };
 
     let mut pool = RuleProviderPool::new();
+    for (report, maybe_set) in ordered.drain(..) {
+        if let Some(set) = maybe_set {
+            pool.insert(report.name.clone(), set);
+        }
+        resolution.providers.push(report);
+    }
+    resolution.pool = Arc::new(pool);
+    resolution
+}
 
-    for provider in &config.rule_provider {
-        let name = provider.name.clone();
-        let provider_type = provider.provider_type;
-        let format = provider.format;
-        // `provider.interval` is intentionally absent here: background refresh cadence is a
-        // scheduling concern owned by `ProviderSchedule`, which reads the key for real
-        // (ADR-0006, ADR-0037). Naming it here only to satisfy a lint would be the dead
-        // binding that made the key look wired while it was not.
+async fn resolve_single_provider(
+    provider: RuleProvider,
+    config_directory: PathBuf,
+    cache_dir: PathBuf,
+    timeout: Duration,
+    socket_config: SocketConfig,
+) -> (ResolvedRuleProvider, Option<DrbSet>) {
+    let name = provider.name;
+    let provider_type = provider.provider_type;
+    let format = provider.format;
+    // `provider.interval` is intentionally absent here: background refresh cadence is a
+    // scheduling concern owned by `ProviderSchedule`, which reads the key for real
+    // (ADR-0006, ADR-0037). Naming it here only to satisfy a lint would be the dead
+    // binding that made the key look wired while it was not.
 
-        match provider_type {
-            ProviderType::File => {
-                let Some(path_str) = &provider.path else {
-                    resolution.providers.push(ResolvedRuleProvider {
+    match provider_type {
+        ProviderType::File => {
+            let Some(path_str) = provider.path else {
+                return (
+                    ResolvedRuleProvider {
                         name,
                         provider_type,
                         format,
@@ -264,22 +346,32 @@ pub async fn resolve_rule_providers_with(
                         intervals: 0,
                         domains: 0,
                         error: Some("missing path for file provider".to_owned()),
-                    });
-                    continue;
-                };
+                    },
+                    None,
+                );
+            };
 
-                let file_path = if Path::new(path_str).is_absolute() {
-                    PathBuf::from(path_str)
-                } else {
-                    config_directory.join(path_str)
-                };
+            let file_path = if Path::new(&path_str).is_absolute() {
+                PathBuf::from(&path_str)
+            } else {
+                config_directory.join(&path_str)
+            };
 
-                match load_file_provider(&file_path, &name, format) {
-                    Ok(set) => {
-                        let intervals = set.v4_intervals.len() + set.v6_intervals.len();
-                        let domains = set.domain_patterns();
-                        pool.insert(name.clone(), set);
-                        resolution.providers.push(ResolvedRuleProvider {
+            // File reading + SHA-256 verification + DRB decoding are CPU-bound; offload to
+            // Tokio's blocking pool so multiple rule sets decode across cores in parallel.
+            let name_for_task = name.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                load_file_provider(&file_path, &name_for_task, format)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("rule provider decode task failed: {error}")));
+
+            match loaded {
+                Ok(set) => {
+                    let intervals = set.v4_intervals().len() + set.v6_intervals().len();
+                    let domains = set.domain_patterns();
+                    (
+                        ResolvedRuleProvider {
                             name,
                             provider_type,
                             format,
@@ -287,24 +379,28 @@ pub async fn resolve_rule_providers_with(
                             intervals,
                             domains,
                             error: None,
-                        });
-                    }
-                    Err(err) => {
-                        resolution.providers.push(ResolvedRuleProvider {
-                            name,
-                            provider_type,
-                            format,
-                            from_cache: false,
-                            intervals: 0,
-                            domains: 0,
-                            error: Some(err),
-                        });
-                    }
+                        },
+                        Some(set),
+                    )
                 }
+                Err(err) => (
+                    ResolvedRuleProvider {
+                        name,
+                        provider_type,
+                        format,
+                        from_cache: false,
+                        intervals: 0,
+                        domains: 0,
+                        error: Some(err),
+                    },
+                    None,
+                ),
             }
-            ProviderType::Http => {
-                let Some(url) = &provider.url else {
-                    resolution.providers.push(ResolvedRuleProvider {
+        }
+        ProviderType::Http => {
+            let Some(url) = provider.url else {
+                return (
+                    ResolvedRuleProvider {
                         name,
                         provider_type,
                         format,
@@ -312,26 +408,20 @@ pub async fn resolve_rule_providers_with(
                         intervals: 0,
                         domains: 0,
                         error: Some("missing url for http provider".to_owned()),
-                    });
-                    continue;
-                };
+                    },
+                    None,
+                );
+            };
 
-                let cache_file = cache_dir.join(format!("{name}.drb"));
-                match fetch_http_provider(
-                    url,
-                    &cache_file,
-                    &name,
-                    format,
-                    timeout,
-                    socket_config.clone(),
-                )
+            let cache_file = cache_dir.join(format!("{name}.drb"));
+            match fetch_http_provider(&url, &cache_file, &name, format, timeout, socket_config)
                 .await
-                {
-                    Ok((set, from_cache)) => {
-                        let intervals = set.v4_intervals.len() + set.v6_intervals.len();
-                        let domains = set.domain_patterns();
-                        pool.insert(name.clone(), set);
-                        resolution.providers.push(ResolvedRuleProvider {
+            {
+                Ok((set, from_cache)) => {
+                    let intervals = set.v4_intervals().len() + set.v6_intervals().len();
+                    let domains = set.domain_patterns();
+                    (
+                        ResolvedRuleProvider {
                             name,
                             provider_type,
                             format,
@@ -339,26 +429,25 @@ pub async fn resolve_rule_providers_with(
                             intervals,
                             domains,
                             error: None,
-                        });
-                    }
-                    Err(err) => {
-                        resolution.providers.push(ResolvedRuleProvider {
-                            name,
-                            provider_type,
-                            format,
-                            from_cache: false,
-                            intervals: 0,
-                            domains: 0,
-                            error: Some(err),
-                        });
-                    }
+                        },
+                        Some(set),
+                    )
                 }
+                Err(err) => (
+                    ResolvedRuleProvider {
+                        name,
+                        provider_type,
+                        format,
+                        from_cache: false,
+                        intervals: 0,
+                        domains: 0,
+                        error: Some(err),
+                    },
+                    None,
+                ),
             }
         }
     }
-
-    resolution.pool = Arc::new(pool);
-    resolution
 }
 
 fn load_file_provider(path: &Path, tag: &str, format: ProviderFormat) -> Result<DrbSet, String> {
@@ -578,8 +667,46 @@ mod tests {
         assert_eq!(res.pool.len(), 1);
 
         let set = res.pool.get("corp").expect("found corp");
-        assert_eq!(set.v4_intervals.len(), 1);
+        assert_eq!(set.v4_intervals().len(), 1);
         assert_eq!(set.domain_patterns(), 1);
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test]
+    async fn parallel_file_provider_resolution_preserves_declaration_order() {
+        let temp =
+            std::env::temp_dir().join(format!("daer-rule-order-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp);
+        let mut config = Config::default();
+        for (name, body) in [
+            ("alpha", "10.0.0.0/8\nalpha.example\n"),
+            ("beta", "172.16.0.0/12\nbeta.example\n"),
+            ("gamma", "192.168.0.0/16\ngamma.example\n"),
+        ] {
+            let path = temp.join(format!("{name}.txt"));
+            fs::write(&path, body).unwrap();
+            config.rule_provider.push(RuleProvider {
+                name: name.to_owned(),
+                provider_type: ProviderType::File,
+                url: None,
+                path: Some(path.to_str().unwrap().to_owned()),
+                format: ProviderFormat::Text,
+                interval: None,
+            });
+        }
+
+        let res = resolve_rule_providers_with(
+            &config,
+            &temp,
+            Duration::from_secs(1),
+            SocketConfig::default(),
+        )
+        .await;
+        assert!(res.all_usable(), "resolution: {:?}", res.describe());
+        let names: Vec<&str> = res.providers.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+        assert_eq!(res.pool.len(), 3);
 
         let _ = fs::remove_dir_all(&temp);
     }
@@ -608,7 +735,7 @@ mod tests {
         .await;
         assert_eq!(refreshed.outcome, RefreshOutcome::Changed);
         let set = refreshed.set.expect("the relative path was resolved");
-        assert_eq!(set.v4_intervals.len(), 1);
+        assert_eq!(set.v4_intervals().len(), 1);
         assert_eq!(set.domain_patterns(), 1);
 
         let _ = fs::remove_dir_all(&temp);

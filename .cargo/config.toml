@@ -1,2 +1,4 @@
+include = [{ path = "config.local.toml", optional = true }]
+
 [alias]
 xtask = "run --package xtask --"

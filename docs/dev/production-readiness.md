@@ -22,7 +22,7 @@ changes and need fresh runs for their respective targets.
 | x86_64 release | Pass | Locked optimized build. Two packaging runs from the same inputs gave identical SHA-256 sums for the binary and source archives. Extracted binaries ran, the bundled configuration and object passed `check`, and the delivery script's preflight passed with that configuration. |
 | eBPF build | Pass after correction | Clang 15 rejected the result of the atomic addition with its default BPF target. The workspace and packaged rebuild script now select ISA v3. Clang 15 and 22 compiled production and test objects and rebuilt the packaged source against host BTF. The Clang 22 objects remained byte-identical to the ones tested in the guests. |
 | Kernel | Pass with BTF on x86_64 and emulated ARM64 | Debian 6.12.117 x86_64 with BTF passed all 60 datapath cases, TCX attach, cgroup process-name lookup and object checks (20 maps, 20 programs). A 6.18.44 guest without kernel BTF failed the test-program verifier and process-name checks with both the baseline and candidate objects. |
-| UDP feedback | Pass in both x86_64 guests | [ADR-0060](../adr/0060-udp-rejection-feedback.md) and the [isolated fixture](testing.md#udp-rejection-through-the-real-redirect) cover local and LAN IPv4 and IPv6 clients. The packaged unit omits `--udp-reject` and `CAP_NET_RAW`. The disabled arm submitted zero responses. Enabling feedback remains an operator decision. |
+| UDP feedback | Pass in both x86_64 guests | [ADR-0060](../adr/0060-udp-rejection-feedback.md) and the [isolated fixture](guides/testing.md#udp-rejection-through-the-real-redirect) cover local and LAN IPv4 and IPv6 clients. The packaged unit omits `--udp-reject` and `CAP_NET_RAW`. The disabled arm submitted zero responses. Enabling feedback remains an operator decision. |
 | Dependency policy | Pass | Locked serde, serde_core and serde_derive at 1.0.230. Cargo deny passed advisories, bans, licenses and sources. Warnings remain for duplicate versions, wildcard requirements and unused license allowances. |
 | Readiness and lifecycle | Pass in isolation | With either or both DNS ports occupied the process exits before readiness. With both ports free, 256 stalled TCP clients filled the DNS worker set. UDP still answered, the queued TCP query completed after release, and the live socket supplied a bundle despite a failed state-file write. Required relay failure and normal shutdown have separate tests. See [ADR-0061](../adr/0061-service-readiness-and-capacity.md). |
 | Privileged ingress | Pass on x86_64 | Debian Linux 6.12.117 guest. 15 passed with no runtime skips. The two ignored entries are the invalid single-namespace topology and a child test invoked by the dual-stack driver. Includes DHCP, reload, status, transparent TCP and UDP and private ingress teardown. Sending SIGHUP immediately on `daemon.listening` exposed a startup race. After moving signal registration earlier, eight additional repetitions reached readiness and published generation two. |
@@ -45,7 +45,7 @@ occupancy on site before using these results for capacity planning.
 
 ## Remaining site evidence
 
-The [automated lab](testing.md#automated-service-acceptance) needs no external
+The [automated lab](guides/testing.md#automated-service-acceptance) needs no external
 account. It runs on a private network and exercises both success and failure.
 The release workflow includes the CI and lifecycle gates, but a local run cannot
 attest the hosted jobs. Keep production approval pending until the final commit
@@ -59,16 +59,16 @@ not only on a developer machine.
 
 | Gate | Command | What it proves |
 | :--- | :--- | :--- |
-| Build and unit contract | [Build and verification commands](build-and-run.md#4-verifying) plus `cargo nextest run --workspace` and `cargo test --workspace --doc` | Unit, integration and documentation tests, architecture checks, ABI, events, incident records and object preflight |
-| Kernel datapath | `cargo xtask e2e kernel` (see [Testing §5](testing.md#5-ignored-tests-and-privileged-gates)) | verifier acceptance, TCX and cgroup v2 hook attachment, in-kernel datapath cases |
-| Userspace data path | `cargo xtask e2e ingress` (see [Testing §5](testing.md#5-ignored-tests-and-privileged-gates)) | transparent relay, IPv4/IPv6 UDP, private ingress lifecycle, DHCP, `cli_live`, `SIGHUP` reload |
+| Build and unit contract | [Build and verification commands](guides/build-and-run.md#4-verifying) plus `cargo nextest run --workspace` and `cargo test --workspace --doc` | Unit, integration and documentation tests, architecture checks, ABI, events, incident records and object preflight |
+| Kernel datapath | `cargo xtask e2e kernel` (see [Testing §5](guides/testing.md#5-ignored-tests-and-privileged-gates)) | verifier acceptance, TCX and cgroup v2 hook attachment, in-kernel datapath cases |
+| Userspace data path | `cargo xtask e2e ingress` (see [Testing §5](guides/testing.md#5-ignored-tests-and-privileged-gates)) | transparent relay, IPv4/IPv6 UDP, private ingress lifecycle, DHCP, `cli_live`, `SIGHUP` reload |
 | Real delivery | `sudo scripts/delivery-check.sh --config <site.toml>` | real daemon, real TCX, real node, `example.com` returns 200 |
 | Termination | the same delivery check | `SIGKILL` leaves no TCX link, qdisc, veth, namespace or `daer0` sysctl |
 | Install and lifecycle | `scripts/install.sh`, then repeated `systemctl restart daer` and one `stop`/`start` | the packaged unit starts, reloads, drains, and survives repeated restarts and a stop/start without stale state |
 | Soak | at least 24 h of representative traffic | no fd/map/session leak and no unbounded memory growth |
 
 The layers, their placement rules, and the reason a skip is not coverage are defined in
-[Test Architecture](testing.md) (ADR-0052).
+[Test Architecture](guides/testing.md) (ADR-0052).
 
 The site configuration used by the delivery check is **not** in the repository. It belongs under
 the ignored `target/` directory or outside the tree, and must be readable only by the operator.
@@ -85,7 +85,7 @@ remain useful evidence when a target-specific item is open.
 - [ ] The measured request returns HTTP 200 through its intended node and the direct-path negative control fails the proxy check.
 - [ ] The same run prints the `SIGKILL` line proving no daer-owned network state survives.
 - [ ] TCP, UDP (if required), IPv4 and IPv6 match the intended deployment.
-- [ ] The host has been prepared according to [Test Environment Requirements](test-environment.md),
+- [ ] The host has been prepared according to [Test Environment Requirements](guides/test-environment.md),
       including a cgroup v2 unified hierarchy for `pname`.
 - [ ] No host firewall rule depends on a site-configured socket mark; the mark is internal
       (`0x64616572`) and the datapath compares it itself.
@@ -129,4 +129,4 @@ has been attached to the release review. A green `cargo nextest run --workspace`
 enough: it runs deterministic tests, not the real TCX delivery path.
 
 For host preparation, including removal of an old `dae` installation or another proxy, see
-[Test Environment Requirements](test-environment.md).
+[Test Environment Requirements](guides/test-environment.md).

@@ -12,7 +12,7 @@ the attach mechanics. (2) is what the steps below do on a real box. Everything t
 to fail when it is wrong: the kernel policy table against the userspace evaluator
 (`tests/integration/routing_kernel_policy.rs`), the ABI against the compiled object, and the
 transparent path with a real `nftables tproxy` rule plus a negative control
-(`tests/e2e/control_transparent.rs`, [ADR-0007](../adr/0007-verification.md)).
+(`tests/e2e/control_transparent.rs`, [ADR-0007](../../adr/0007-verification.md)).
 
 ## Step 0 — build on the target machine
 

@@ -47,7 +47,7 @@ daer run [OPTIONS]
 | `--udp-reject` | `false` | Request ICMP/ICMPv6 port unreachable for eligible protocol denials on UDP/443. Requires the matching eBPF object and `CAP_NET_RAW`. Conflicts with `--no-datapath`. |
 | `--no-datapath` | `false` | Serve without attaching the kernel program; removes the `CAP_BPF`/`CAP_PERFMON`/`CAP_SYS_ADMIN` requirements, but the transparent listener still needs `CAP_NET_ADMIN`. No traffic is redirected, so nothing is proxied. |
 | `--dry-run` | `false` | Report what the daemon would do and **change nothing**: no port bind, no device pair, no private ingress namespace, no sysctl, no policy route, no `bpf()`. Needs no capability. |
-| `--shutdown-timeout <SECONDS>` | `10` | Maximum grace period for live flows after `SIGTERM`/`SIGINT`; the listener stops accepting immediately. `0` exits without draining. The shipped systemd unit passes `5`. |
+| `--shutdown-timeout <SECONDS>` | `0` | Maximum grace period for live flows after `SIGTERM`/`SIGINT`; the listener stops accepting immediately. `0` (default, ADR-0066) detaches and exits immediately so restarts do not blackhole new connections while waiting on long-lived streams. Use `SIGHUP` (`systemctl reload`) for zero-downtime config/rule reloads. |
 
 [Active UDP rejection](../adr/0060-udp-rejection-feedback.md) is a startup option.
 It preserves the routing verdict. Only the first protocol denial can request
@@ -142,7 +142,8 @@ The JSON field `transport` is `tcp` or `udp`. The `outcome` field explains the e
 | --- | --- | --- |
 | `forward` | The outbound admits the flow. | 0 |
 | `rule_blocked` | A routing rule or fallback blocks the flow. | 1 |
-| `no_node` | The election has no selectable node. | 1 |
+| `pending_probe` | The automatic `mode = "url"` election has candidates but no live health sample yet. | 1 |
+| `no_node` | The election has no selectable node (empty or all candidates probed dead). | 1 |
 | `protocol_denied` | The selected protocol declines this UDP destination. | 1 |
 | `udp_unsupported` | The selected node has no datagram connector. | 1 |
 

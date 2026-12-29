@@ -29,6 +29,7 @@
 //! CDN edge, and consecutive edges collapse into a single /16.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, OnceLock};
 
 use ipnet::IpNet;
 
@@ -39,16 +40,24 @@ use ipnet::IpNet;
 /// and accepting it silently would turn a typo into a multi-megabyte generation.
 pub const MAX_PREFIXES: usize = 1 << 22;
 
-/// A compiled set of IP prefixes, as merged intervals.
-#[derive(Debug, Clone, Default)]
-pub struct IpIndex {
+#[derive(Debug)]
+struct IpIndexInner {
     /// Sorted, non-overlapping, non-adjacent inclusive `[start, end]` ranges.
     v4: Vec<(u32, u32)>,
     v6: Vec<(u128, u128)>,
-    /// The prefixes as written, for diagnostics.
-    prefixes: Vec<IpNet>,
-    /// Distinct prefixes before merging, for the limit check and for reports.
-    len: usize,
+    /// Either the explicit prefixes supplied to [`IpIndex::new`]/[`IpIndex::from_merged`], or
+    /// lazily decomposed minimal CIDRs derived from `(v4, v6)` on first access by kernel LPM
+    /// compilation or `daer route --why` (ADR-0067).
+    prefixes: OnceLock<Vec<IpNet>>,
+    /// Prefix count when constructed from explicit prefixes (which may contain duplicates
+    /// before interval merging). `None` when constructed directly from merged intervals.
+    explicit_len: Option<usize>,
+}
+
+/// A compiled, immutable, `Arc`-shared set of IP prefixes, stored as merged intervals.
+#[derive(Debug, Clone, Default)]
+pub struct IpIndex {
+    inner: Option<Arc<IpIndexInner>>,
 }
 
 impl IpIndex {
@@ -90,116 +99,168 @@ impl IpIndex {
             )));
         }
 
+        if total == 0 {
+            return Ok(Self::default());
+        }
+
         Ok(Self {
-            v4: merge(v4),
-            v6: merge(v6),
-            prefixes: prefixes.to_vec(),
-            len: total,
+            inner: Some(Arc::new(IpIndexInner {
+                v4: merge(v4),
+                v6: merge(v6),
+                prefixes: OnceLock::from(prefixes.to_vec()),
+                explicit_len: Some(total),
+            })),
         })
     }
 
     /// True when `addr` falls inside any prefix in the set.
     #[must_use]
     pub fn contains(&self, addr: IpAddr) -> bool {
+        let Some(inner) = self.inner.as_deref() else {
+            return false;
+        };
         match addr {
-            IpAddr::V4(addr) => self.contains_v4(addr),
+            IpAddr::V4(addr) => Self::contains_v4_inner(inner, addr),
             IpAddr::V6(addr) => {
                 // An IPv4-mapped address is an IPv4 address in an IPv6 envelope. A
                 // `dip(geoip:cn)` rule must still match it, or every dual-stacked
                 // flow silently escapes the rule.
                 if let Some(mapped) = addr.to_ipv4_mapped() {
-                    return self.contains_v4(mapped);
+                    return Self::contains_v4_inner(inner, mapped);
                 }
-                in_ranges(&self.v6, u128::from(addr))
+                in_ranges(&inner.v6, u128::from(addr))
             }
         }
     }
 
-    fn contains_v4(&self, addr: Ipv4Addr) -> bool {
-        if !self.v4.is_empty() && in_ranges(&self.v4, u32::from(addr)) {
+    /// True when the raw IPv4 host-order address falls inside any IPv4 interval.
+    #[must_use]
+    pub fn contains_v4_raw(&self, target: u32) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| in_ranges(&inner.v4, target))
+    }
+
+    /// True when the raw IPv6 host-order address falls inside any IPv6 interval.
+    #[must_use]
+    pub fn contains_v6_raw(&self, target: u128) -> bool {
+        self.inner
+            .as_deref()
+            .is_some_and(|inner| in_ranges(&inner.v6, target))
+    }
+
+    fn contains_v4_inner(inner: &IpIndexInner, addr: Ipv4Addr) -> bool {
+        if !inner.v4.is_empty() && in_ranges(&inner.v4, u32::from(addr)) {
             return true;
         }
         // A v4 address can also be named by a v6 set (`::ffff:0:0/96` and friends).
-        if !self.v6.is_empty() {
-            return in_ranges(&self.v6, u128::from(addr.to_ipv6_mapped()));
+        if !inner.v6.is_empty() {
+            return in_ranges(&inner.v6, u128::from(addr.to_ipv6_mapped()));
         }
         false
     }
 
-    /// The prefixes as written, for diagnostics.
+    /// The prefixes as written (or lazily decomposed from intervals on first call).
     #[must_use]
     pub fn prefixes(&self) -> &[IpNet] {
-        &self.prefixes
+        let Some(inner) = self.inner.as_deref() else {
+            return &[];
+        };
+        inner
+            .prefixes
+            .get_or_init(|| decompose_intervals(&inner.v4, &inner.v6))
     }
 
     /// How many prefixes the set holds (before interval merging).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.len
+        let Some(inner) = self.inner.as_deref() else {
+            return 0;
+        };
+        match inner.explicit_len {
+            Some(len) => len,
+            None => self.prefixes().len().max(inner.v4.len() + inner.v6.len()),
+        }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.inner.is_none()
     }
 
-    /// Compiles directly from closed intervals, deriving minimal CIDRs on demand for kernel LPM.
+    /// Compiles directly from closed intervals, deriving minimal CIDRs lazily on first
+    /// [`Self::prefixes`] call (for kernel LPM compilation or `daer route --why`).
     #[must_use]
     pub fn from_intervals(v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>) -> Self {
-        let mut prefixes = Vec::new();
-        for &(start, end) in &v4 {
-            prefixes.extend(
-                daer_rule_ast::decompose_v4_interval(start, end)
-                    .into_iter()
-                    .map(IpNet::V4),
-            );
+        if v4.is_empty() && v6.is_empty() {
+            return Self::default();
         }
-        for &(start, end) in &v6 {
-            prefixes.extend(
-                daer_rule_ast::decompose_v6_interval(start, end)
-                    .into_iter()
-                    .map(IpNet::V6),
-            );
-        }
-        let total = v4.len() + v6.len();
         Self {
-            v4,
-            v6,
-            len: prefixes.len().max(total),
-            prefixes,
+            inner: Some(Arc::new(IpIndexInner {
+                v4,
+                v6,
+                prefixes: OnceLock::new(),
+                explicit_len: None,
+            })),
         }
     }
 
     /// Compiles directly from pre-merged intervals and prefixes (e.g. from a DRB).
     #[must_use]
     pub fn from_merged(v4: Vec<(u32, u32)>, v6: Vec<(u128, u128)>, prefixes: Vec<IpNet>) -> Self {
-        let total = v4.len() + v6.len();
+        if v4.is_empty() && v6.is_empty() && prefixes.is_empty() {
+            return Self::default();
+        }
+        let total = prefixes.len().max(v4.len() + v6.len());
         Self {
-            v4,
-            v6,
-            len: prefixes.len().max(total),
-            prefixes,
+            inner: Some(Arc::new(IpIndexInner {
+                v4,
+                v6,
+                prefixes: OnceLock::from(prefixes),
+                explicit_len: Some(total),
+            })),
         }
     }
 
     /// Slices the sorted, merged IPv4 intervals.
     #[must_use]
     pub fn v4_intervals(&self) -> &[(u32, u32)] {
-        &self.v4
+        self.inner.as_deref().map_or(&[], |inner| &inner.v4)
     }
 
     /// Slices the sorted, merged IPv6 intervals.
     #[must_use]
     pub fn v6_intervals(&self) -> &[(u128, u128)] {
-        &self.v6
+        self.inner.as_deref().map_or(&[], |inner| &inner.v6)
     }
 
     /// How many intervals the set compiles to. Exposed for tests that assert the
     /// merge actually merges; not part of the matching contract.
     #[must_use]
     pub fn interval_count(&self) -> usize {
-        self.v4.len() + self.v6.len()
+        self.inner
+            .as_deref()
+            .map_or(0, |inner| inner.v4.len() + inner.v6.len())
     }
+}
+
+fn decompose_intervals(v4: &[(u32, u32)], v6: &[(u128, u128)]) -> Vec<IpNet> {
+    let mut prefixes = Vec::with_capacity(v4.len() + v6.len());
+    for &(start, end) in v4 {
+        prefixes.extend(
+            daer_rule_ast::decompose_v4_interval(start, end)
+                .into_iter()
+                .map(IpNet::V4),
+        );
+    }
+    for &(start, end) in v6 {
+        prefixes.extend(
+            daer_rule_ast::decompose_v6_interval(start, end)
+                .into_iter()
+                .map(IpNet::V6),
+        );
+    }
+    prefixes
 }
 
 /// Sorts and coalesces intervals that overlap or touch.
@@ -303,10 +364,22 @@ fn low_mask_u128(host_bits: u32) -> u128 {
 }
 
 impl PartialEq for IpIndex {
-    /// Two indexes are equal when they name the same prefixes. The interval layout
-    /// is a construction detail; the identity is the set that was compiled.
+    /// Two indexes are equal when they represent the same prefix set. Interval-backed indexes
+    /// compare their canonical sorted intervals without triggering lazy CIDR decomposition.
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.prefixes == other.prefixes
+        match (&self.inner, &other.inner) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                if Arc::ptr_eq(left, right) {
+                    return true;
+                }
+                if left.explicit_len.is_none() && right.explicit_len.is_none() {
+                    return left.v4 == right.v4 && left.v6 == right.v6;
+                }
+                self.len() == other.len() && self.prefixes() == other.prefixes()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -437,5 +510,45 @@ mod tests {
         assert!(contains(&index, "::1"));
         assert!(contains(&index, "2001:db8::1"));
         assert!(contains(&index, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"));
+    }
+
+    #[test]
+    fn from_intervals_defers_cidr_decomposition_until_prefixes_are_requested() {
+        let start = u32::from(Ipv4Addr::new(10, 0, 0, 1));
+        let end = u32::from(Ipv4Addr::new(10, 0, 0, 10));
+        let idx = IpIndex::from_intervals(vec![(start, end)], Vec::new());
+        let cloned = idx.clone();
+        assert!(
+            Arc::ptr_eq(
+                idx.inner.as_ref().expect("non-empty"),
+                cloned.inner.as_ref().expect("non-empty")
+            ),
+            "cloning IpIndex must share its Arc backing store"
+        );
+        assert!(contains(&idx, "10.0.0.5"));
+        assert!(!contains(&idx, "10.0.0.11"));
+        assert!(
+            idx.inner
+                .as_ref()
+                .expect("non-empty")
+                .prefixes
+                .get()
+                .is_none(),
+            "membership queries must not eagerly materialize CIDR prefixes"
+        );
+        assert!(
+            !idx.prefixes().is_empty(),
+            "requesting prefixes decomposes intervals on demand"
+        );
+        assert!(
+            cloned
+                .inner
+                .as_ref()
+                .expect("non-empty")
+                .prefixes
+                .get()
+                .is_some(),
+            "materialized prefixes are cached across shared clones"
+        );
     }
 }

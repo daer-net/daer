@@ -37,10 +37,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use daer_config::WanInterface;
-use daer_control::daemon::{Daemon, resolve_interfaces};
+use daer_control::daemon::{BoundListeners, Daemon, resolve_interfaces};
 use daer_control::datapath;
 use daer_control::datapath::{DEVICE, PEER};
-use daer_control::decide::RouterOptions;
+use daer_control::decide::{CompiledRouting, RouterOptions};
 use daer_control::rule_provider::{
     DEFAULT_TIMEOUT as DEFAULT_REFRESH_TIMEOUT, ProviderSchedule, RefreshOutcome,
     refresh_rule_provider,
@@ -156,6 +156,18 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         return report_plan(&loaded, &rule_providers, &options, &lan, &wan).await;
     }
 
+    // Compile and validate the routing rules before mutating any kernel state (namespace,
+    // sockets, or BPF). This also computes the kernel policy needed by `attach` so `gen1`
+    // can be built once — already carrying the live `KernelObserver` — without a second
+    // startup generation rebuild (ADR-0066).
+    let compiled = CompiledRouting::compile(&loaded, Some(&rule_providers))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    // Install signal handlers before preparing the namespace or attaching eBPF so an early
+    // SIGTERM or SIGHUP arriving during startup is never dropped.
+    #[cfg(unix)]
+    let signals = Signals::install()?;
+
     notifier.status("preparing the private ingress");
 
     // The socket mark, decided once for the whole run.
@@ -210,19 +222,57 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
                 .map_err(|error| anyhow::anyhow!("cannot prepare the private ingress: {error}"))?,
         )
     };
-    let mut daemon = match ingress {
-        Some(ingress) => Daemon::bind_in(&loaded, &base_options, Some(ingress)),
-        None => Daemon::bind(&loaded, &base_options),
+    let bound =
+        BoundListeners::bind(ingress, so_mark).map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    let mut telemetry = None;
+    let (ebpf, datapath_status, options_router): (
+        Option<daer_control::datapath::Attached>,
+        daer_control::daemon::DatapathStatus,
+        RouterOptions,
+    ) = if options.no_datapath {
+        daer_observe::warn!(
+            daer_observe::EventCode::DaemonNoDatapath,
+            "serving without the kernel datapath (--no-datapath): nothing is redirected \
+             into the transparent port, so no traffic is actually proxied"
+        );
+        (
+            None,
+            daer_control::daemon::DatapathStatus {
+                attached: false,
+                skipped: vec!["--no-datapath".to_owned()],
+            },
+            base_options,
+        )
+    } else {
+        notifier.status("attaching the kernel datapath");
+        let kernel_policy = compiled.kernel_policy();
+        let mut attached = attach(&bound, &options, &lan, &wan, so_mark, &kernel_policy).await?;
+        let with_observer = base_options.with_kernel_observer(Some(attached.observer()));
+        telemetry = Some(attached.take_telemetry().map_err(anyhow::Error::msg)?);
+        (
+            Some(attached),
+            daer_control::daemon::DatapathStatus {
+                attached: true,
+                skipped: Vec::new(),
+            },
+            with_observer,
+        )
+    };
+
+    // Build `gen1` once, already wired with the datapath's `KernelObserver` (mac/dscp/pname).
+    let mut daemon = Daemon::from_bound_compiled(bound, &loaded, compiled, &options_router)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    daemon.datapath = datapath_status;
+    if options.udp_reject
+        && let Some(attached) = ebpf.as_ref()
+    {
+        attached.enable_udp_feedback(&daemon, so_mark.context("missing feedback socket mark")?)?;
     }
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
     daemon.generation().router().reconcile_overrides();
     for warning in daemon.generation().warnings() {
         daer_observe::warn!(daer_observe::EventCode::DaemonConfigWarning,%warning, "configuration warning");
     }
-    // An operator can signal immediately after observing daemon.listening.
-    // Register before publishing the port, including during datapath setup.
-    #[cfg(unix)]
-    let signals = Signals::install()?;
     daer_observe::info!(daer_observe::EventCode::DaemonListening,
         port = daemon.port,
         so_mark = ?so_mark,
@@ -232,69 +282,6 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
         generation = %daemon.generation().describe(),
         "listening for redirected flows"
     );
-
-    let mut telemetry = None;
-    let ebpf: Option<daer_control::datapath::Attached> = if options.no_datapath {
-        daemon.datapath = daer_control::daemon::DatapathStatus {
-            attached: false,
-            skipped: vec!["--no-datapath".to_owned()],
-        };
-        daer_observe::warn!(
-            daer_observe::EventCode::DaemonNoDatapath,
-            "serving without the kernel datapath (--no-datapath): nothing is redirected \
-             into the transparent port, so no traffic is actually proxied"
-        );
-        None
-    } else {
-        notifier.status("attaching the kernel datapath");
-        let mut attached = attach(&daemon, &options, &lan, &wan, so_mark).await?;
-        daemon.datapath = daer_control::daemon::DatapathStatus {
-            attached: true,
-            skipped: Vec::new(),
-        };
-        if options.udp_reject {
-            attached
-                .enable_udp_feedback(&daemon, so_mark.context("missing feedback socket mark")?)?;
-        }
-        telemetry = Some(attached.take_telemetry().map_err(anyhow::Error::msg)?);
-        Some(attached)
-    };
-
-    // The observer only exists once the datapath is attached, so the generation that will
-    // serve has to be rebuilt with it. This is not cosmetic: without the observer the router
-    // matches on addresses and the sniffed name only, so `mac(...)`, `dscp(...)`, and
-    // `pname(...)` rules cannot match even though the cgroup hooks are attached.
-    let options_router = match ebpf.as_ref() {
-        Some(attached) => {
-            let with_observer = base_options
-                .clone()
-                .with_kernel_observer(Some(attached.observer()));
-            // A rebuild, not a mutation: a generation is immutable once published, and the
-            // reload path is the only thing that replaces one. A failure here leaves the
-            // address-only generation serving, which is correct but degraded, so it is a
-            // warning rather than a refusal.
-            match daemon.reload(&loaded, &with_observer) {
-                Ok(()) => {
-                    daemon.generation().router().reconcile_overrides();
-                    daer_observe::info!(daer_observe::EventCode::DaemonDatapathRebuilt,
-                        generation = %daemon.generation().describe(),
-                        "generation rebuilt with the datapath's flow facts (mac/dscp/pname)"
-                    );
-                    with_observer
-                }
-                Err(error) => {
-                    daer_observe::warn!(
-                        daer_observe::EventCode::DaemonDatapathRebuildFailed,
-                        %error,
-                        "could not rebuild the generation with the datapath's flow facts; \
-                         mac/dscp/pname rules will not match"
-                    );
-                    base_options
-                }
-            }
-        }
-        None => base_options,
-    };
 
     // ADR-0006: health scheduling is part of the daemon, not an optional extra. Without it a
     // latency policy's alive set stays empty and every flow to such a group is refused.
@@ -345,10 +332,10 @@ pub async fn run(options: RunOptions) -> anyhow::Result<()> {
     if let Some(dns) = dns {
         dns.stop().await;
     }
-    // `Attached`'s drop detaches the peer link on a thread inside `daer0ns` before dropping
-    // the object. Normal field drop order does the rest: the datapath guards remove their
-    // routes and sysctls, `Daemon` closes the listeners, and `IngressNamespace` deletes the
-    // namespace. There is no explicit teardown path for a caller to forget.
+    // Dropping `Attached` closes every fd-owned TCX and cgroup `bpf_link` directly in the
+    // kernel. Normal field drop order does the rest: `Daemon` closes the listeners, then
+    // `IngressNamespace` removes `daer0` via netlink and detaches `/run/netns/daer0ns`,
+    // letting the kernel reclaim all namespace-scoped routes, rules, and sysctls atomically.
     result
 }
 
@@ -904,13 +891,14 @@ fn datapath_generation_from(pid: u32, nanos: u32) -> u16 {
 
 /// Attaches the datapath to the ingress prepared before the listeners were bound.
 async fn attach(
-    daemon: &Daemon,
+    bound: &BoundListeners,
     options: &RunOptions,
     lan: &[String],
     wan: &[String],
     so_mark: Option<u32>,
+    kernel_policy: &daer_routing::Policy,
 ) -> anyhow::Result<daer_control::datapath::Attached> {
-    let ingress = daemon
+    let ingress = bound
         .ingress()
         .ok_or_else(|| anyhow::anyhow!("the datapath has no private ingress to attach to"))?;
     let object_path = resolve_object_path(&options.object);
@@ -948,10 +936,10 @@ async fn attach(
         socket_mark: so_mark.unwrap_or(0),
     };
 
-    // The listeners come from the daemon rather than being assembled here: the UDP fd is
-    // part of the same contract, and a datapath attached without it drops every datagram
+    // The listeners come from the bound ingress rather than being assembled here: the UDP fd
+    // is part of the same contract, and a datapath attached without it drops every datagram
     // it redirects.
-    let listeners = daemon
+    let listeners = bound
         .listeners()
         .map_err(|reason| anyhow::anyhow!("cannot attach the datapath: {reason}"))?;
     let ebpf = datapath::attach(
@@ -960,12 +948,12 @@ async fn attach(
         lan,
         wan,
         listeners,
-        &daemon.generation().router().kernel_policy(),
+        kernel_policy,
         ingress,
     )
     .map_err(|error| anyhow::anyhow!("cannot attach the datapath: {error}"))?;
     daer_observe::info!(daer_observe::EventCode::DaemonDatapathAttached,
-        port = daemon.port,
+        port = bound.port(),
         namespace = ingress.namespace.name(),
         device = DEVICE,
         peer = PEER,
@@ -1154,17 +1142,22 @@ async fn serve_until_signal(inputs: ServeInputs<'_>) -> anyhow::Result<()> {
             result = &mut serve => {
                 if result.is_err() { notifier.stopping("required relay stopped"); }
                 result.map_err(|error| anyhow::anyhow!("the accept loop stopped: {error}"))?;
-                // Live flows are owned by the supervisor, not by the loop, so stopping the
-                // loop leaves them relaying. Draining is what keeps a shutdown from
-                // truncating a response: a truncated body is indistinguishable from a wrong
-                // one at the client. The bound is a flag so a reload/restart is not held
-                // hostage by an idle keep-alive connection.
-                notifier.stopping("stopping the listener; draining live flows");
-                notifier.extend_timeout(
-                    options
-                        .shutdown_timeout
-                        .saturating_add(std::time::Duration::from_secs(5)),
-                );
+                // Live flows are owned by the supervisor, not by the loop. When an operator
+                // explicitly asks for a grace period (`--shutdown-timeout > 0`), wait up to
+                // that bound before cancelling them. With the default of 0 (ADR-0066), exit
+                // immediately so `systemctl restart` does not blackhole new connections while
+                // waiting on long-lived multiplexed streams; zero-downtime config reloads use
+                // `SIGHUP` (`systemctl reload`).
+                if options.shutdown_timeout.is_zero() {
+                    notifier.stopping("stopping; detaching datapath");
+                } else {
+                    notifier.stopping("stopping the listener; draining live flows");
+                    notifier.extend_timeout(
+                        options
+                            .shutdown_timeout
+                            .saturating_add(std::time::Duration::from_secs(5)),
+                    );
+                }
                 let drained = drain(daemon, options.shutdown_timeout).await;
                 daemon.supervisor.begin_shutdown();
                 let stats = daemon.stats();
@@ -1586,8 +1579,7 @@ impl HealthScheduler {
                     daer_observe::EventCode::DaemonHealthDisabled,
                     probes = 0usize,
                     reason,
-                    "health scheduling not started (the interval is zero or no node has a \
-                     literal address to probe)"
+                    "health scheduling not started (no enabled, measurable targets)"
                 );
             }
         }
@@ -1678,7 +1670,7 @@ async fn reload(
             // generation; leaving it running would measure a policy nothing routes to.
             health.restart(daemon);
             let generation = daemon.generation();
-            for warning in generation.warnings() {
+            for warning in loaded.warnings.iter().chain(generation.warnings()) {
                 daer_observe::warn!(daer_observe::EventCode::DaemonConfigWarning,%warning, "configuration warning");
             }
             // The caller's refresh pool must be the one the new generation routes with,
@@ -1693,20 +1685,21 @@ async fn reload(
     }
 }
 
-/// Default grace period for live flows on a manual `SIGTERM`/`SIGINT`.
+/// Default grace period for live flows on `SIGTERM`/`SIGINT` (ADR-0066).
 ///
-/// The shipped systemd unit passes a shorter value: a restart should not wait ten seconds on
-/// an idle keep-alive connection, while a manual stop keeps the more conservative default.
-pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+/// Transparent proxies hold dozens of long-lived multiplexed streams (HTTP/2, WebSocket,
+/// SSH) that never finish within a few seconds, and waiting with the eBPF datapath still
+/// attached blackholes new connections while the accept loop is already stopped. Zero exits
+/// immediately on restart; zero-downtime configuration and rule reloads use `SIGHUP`.
+/// Operators who explicitly want a bounded drain can pass `--shutdown-timeout <SECONDS>`.
+pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 0;
 
-/// Closes live flows politely on shutdown.
+/// Closes live flows politely on shutdown when `timeout` is non-zero.
 ///
-/// Exposed so the caller can wait: dropping the process while flows are mid-relay truncates
-/// them, and a truncated HTTP response is indistinguishable from a wrong one at the client.
+/// When `timeout` is zero, returns immediately without arming a timer (`true` only when no
+/// flow is in flight).
 pub async fn drain(daemon: &Daemon, timeout: Duration) -> bool {
-    tokio::time::timeout(timeout, daemon.supervisor.drain())
-        .await
-        .is_ok()
+    daemon.supervisor.drain_within(timeout).await
 }
 
 #[cfg(test)]
@@ -1719,6 +1712,12 @@ mod tests {
         assert_eq!(datapath_generation_from(0x1_0000, 0), 1);
         assert_ne!(datapath_generation_from(0x1234, 0x5678), 0);
         assert_ne!(datapath_generation_from(0x1234, 0x5678), 1);
+    }
+
+    #[test]
+    fn default_shutdown_timeout_is_zero_for_fast_restarts() {
+        // ADR-0066: restarts must not stall for seconds waiting on long-lived streams.
+        assert_eq!(DEFAULT_SHUTDOWN_TIMEOUT_SECS, 0);
     }
 
     #[test]

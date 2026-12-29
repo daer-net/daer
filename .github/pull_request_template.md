@@ -15,7 +15,7 @@
 - [ ] A client-visible failure is a `warn` event with a counter and a remediation, not `debug`-only.
 - [ ] New fields carry a `flow_id`/`query_id` where the event is about one flow or query.
 - [ ] No credential can reach a log or bundle (`Secret`/`RedactedLink`), including error text.
-- [ ] If this fixes a production bug, an incident record exists under `docs/dev/incidents/`
+- [ ] If this fixes a production bug, an incident record exists under `docs/dev/postmortems/`
       and `cargo xtask incident --check` passes.
 
 ## Documentation

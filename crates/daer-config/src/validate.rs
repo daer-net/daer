@@ -419,6 +419,29 @@ fn check_elections(config: &Config) -> Result<(), ConfigError> {
                 ),
             ));
         }
+        if probe.mode == ProbeMode::Url
+            && probe
+                .udp_dns
+                .iter()
+                .any(|entry| crate::ProbeSettings::dns_endpoint(entry).is_none())
+        {
+            return Err(ConfigError::new(
+                "election.udp-dns",
+                format!(
+                    "election {:?}: URL mode requires literal UDP DNS addresses with a nonzero port",
+                    election.name
+                ),
+            ));
+        }
+        if probe.mode == ProbeMode::Url && probe.interval.as_nanos() == 0 {
+            return Err(ConfigError::new(
+                "election.interval",
+                format!(
+                    "election {:?}: URL admission requires a positive probe interval",
+                    election.name
+                ),
+            ));
+        }
         if probe.mode == ProbeMode::Url && probe.url.is_none() {
             return Err(ConfigError::new(
                 "election.url",
@@ -540,21 +563,41 @@ fn check_sniff_shape(config: &Config, has_explicit_domain_rule: bool) -> Result<
     }
 
     match (sniff.enabled, sniff.timeout) {
-        (Some(true), None) => Err(ConfigError::new(
-            "routing.sniff.timeout",
-            "enabled = true requires a positive timeout (for example \"30ms\")",
-        )),
-        (Some(true), Some(timeout)) if timeout.as_nanos() <= 0 => Err(ConfigError::new(
-            "routing.sniff.timeout",
-            format!("must be a positive duration (got \"{timeout}\")"),
-        )),
+        (Some(true), None) => {
+            return Err(ConfigError::new(
+                "routing.sniff.timeout",
+                "enabled = true requires a positive timeout (for example \"30ms\")",
+            ));
+        }
+        (Some(true), Some(timeout)) if timeout.as_nanos() <= 0 => {
+            return Err(ConfigError::new(
+                "routing.sniff.timeout",
+                format!("must be a positive duration (got \"{timeout}\")"),
+            ));
+        }
+        (Some(false), Some(_)) => {
+            return Err(ConfigError::new(
+                "routing.sniff.timeout",
+                "enabled = false does not inspect payload; remove timeout",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError::new(
+                "routing.sniff.timeout",
+                "timeout has no effect without enabled = true",
+            ));
+        }
+        _ => {}
+    }
+
+    match (sniff.enabled, sniff.override_destination) {
         (Some(false), Some(_)) => Err(ConfigError::new(
-            "routing.sniff.timeout",
-            "enabled = false does not inspect payload; remove timeout",
+            "routing.sniff.override-destination",
+            "enabled = false does not inspect payload; remove override-destination",
         )),
         (None, Some(_)) => Err(ConfigError::new(
-            "routing.sniff.timeout",
-            "timeout has no effect without enabled = true",
+            "routing.sniff.override-destination",
+            "override-destination has no effect without enabled = true",
         )),
         _ => Ok(()),
     }
@@ -667,39 +710,25 @@ fn check_dns(config: &mut Config) -> Result<(), ConfigError> {
 }
 
 fn check_endpoints(config: &Config) -> Result<(), ConfigError> {
-    for (name, url) in config
-        .subscription
-        .iter()
-        .map(|sub| (sub.name.as_deref(), &sub.url))
-    {
-        if url.trim().is_empty() {
-            return Err(ConfigError::new(
-                "subscription.url",
-                format!(
-                    "empty URL for subscription {:?}",
-                    name.unwrap_or("<unnamed>")
-                ),
-            ));
-        }
-    }
     let mut sub_names = BTreeSet::new();
     for subscription in &config.subscription {
-        let effective_name = subscription.name.as_deref().unwrap_or("subscription");
-        if let Some(sub_name) = &subscription.name {
-            daer_primitives::node_id::validate_inline_identifier(sub_name).map_err(|reason| {
-                ConfigError::new(
-                    "subscription.name",
-                    format!("subscription {sub_name:?}: {reason}"),
-                )
-            })?;
-        }
-        if !sub_names.insert(effective_name.to_owned()) {
+        let name = &subscription.name;
+        daer_primitives::node_id::validate_inline_identifier(name).map_err(|reason| {
+            ConfigError::new(
+                "subscription.name",
+                format!("subscription {name:?}: {reason}"),
+            )
+        })?;
+        if !sub_names.insert(name) {
             return Err(ConfigError::new(
                 "subscription.name",
-                format!(
-                    "duplicate subscription name {effective_name:?}; each subscription owns its \
-                     own `@<name>:` namespace and cache file"
-                ),
+                format!("duplicate subscription name {name:?}"),
+            ));
+        }
+        if subscription.url.trim().is_empty() {
+            return Err(ConfigError::new(
+                "subscription.url",
+                format!("empty URL for subscription {name:?}"),
             ));
         }
         if let Some(detour) = &subscription.detour

@@ -422,6 +422,18 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 	struct pid_pname *pid_pname;
 	__u64 cookie = bpf_get_socket_cookie(skb);
 
+	/* Explicit SO_MARK loop-evasion and privileged bypass ([INV-MARK-01]):
+	 * any CAP_NET_ADMIN socket carrying daer's exact socket mark (the
+	 * daemon itself or a privileged diagnostic such as `sudo daer probe`)
+	 * must bypass interception even when cgroup hooks recorded its socket
+	 * cookie in cookie_pid_map under another PID. Comparing the full mark
+	 * prevents foreign marks that merely set bit 0x100 from matching. */
+	if (PARAM.socket_mark && skb->mark == PARAM.socket_mark) {
+		if (p)
+			*p = NULL;
+		return true;
+	}
+
 	pid_pname = bpf_map_lookup_elem(&cookie_pid_map, &cookie);
 	if (pid_pname) {
 		refresh_cookie_pid_last_seen(pid_pname);
@@ -440,16 +452,10 @@ static __always_inline bool pid_is_control_plane(struct __sk_buff *skb,
 	}
 	if (p)
 		*p = NULL;
-	/* Fallback for sockets that missed cookie_pid_map (e.g. non-handshake
-	 * packets): compare the exact fwmark configured for daer's own sockets.
-	 * Comparing the whole mark is what keeps a foreign mark that merely
-	 * carries the reserved bit (0x105, 0x1100, ...) from being classified
-	 * as daer's own traffic and skipping the entire routing pass. The
-	 * reserved-bit test survives only as the last resort for a datapath
-	 * whose so_mark was never injected, and it is counted so that such a
-	 * deployment is visible instead of silently over-matching. */
 	if (PARAM.socket_mark)
-		return skb->mark == PARAM.socket_mark;
+		return false;
+	/* Reserved-bit fallback survives only for a datapath whose so_mark was
+	 * never injected, and is counted so it cannot silently over-match. */
 	bump_stat(BPF_STATS_SOCKMARK_FALLBACK);
 	return (skb->mark & 0x100) == 0x100;
 }

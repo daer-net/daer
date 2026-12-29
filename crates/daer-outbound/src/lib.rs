@@ -7,7 +7,7 @@
 //! * [`alive`] — [`AliveDialerSet`], the per-network alive set with tolerance rules.
 //! * [`dialer`] / [`group`] — per-node measured state and the group that selects from it.
 //! * [`direct`] — the direct dialer, with `SO_MARK` applied before `connect(2)`.
-//! * [`filter`] — `group { filter: name(...) && subtag(...) }` and `add_latency`.
+//! * [`filter`] — `group { filter: name(...) && sub(...) }` and `add_latency`.
 //! * [`check`] — node connectivity probes (HTTP HEAD/GET, TCP, UDP DNS).
 //! * [`subscription`] — fetching, decoding, validating, and caching node lists.
 //! * [`node_dialer`] — dispatches nodes to direct, system proxies, or proxy protocols.

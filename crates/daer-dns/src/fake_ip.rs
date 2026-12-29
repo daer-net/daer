@@ -403,6 +403,31 @@ impl DnsSnooper {
             count => SnoopLookup::Ambiguous { candidates: count },
         }
     }
+
+    /// Reports whether `domain` is a live observed DNS candidate for `(client, resolved)`.
+    ///
+    /// Used by payload sniffing to distinguish disambiguation of an existing DNS mapping
+    /// (for example a shared CDN or poisoned address) from an uncorroborated L7 name.
+    #[must_use]
+    pub fn contains(&self, client: IpAddr, resolved: IpAddr, domain: &str) -> bool {
+        let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+        let key = (client, resolved);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(domains) = state.entries.get_mut(&key) else {
+            return false;
+        };
+        let before = domains.len();
+        let now = Instant::now();
+        domains.retain(|_, expires_at| *expires_at > now);
+        let removed = before - domains.len();
+        let matched = domains.contains_key(normalized.as_str());
+        let empty = domains.is_empty();
+        state.len = state.len.saturating_sub(removed);
+        if empty {
+            state.entries.remove(&key);
+        }
+        matched
+    }
 }
 
 #[cfg(test)]
@@ -671,6 +696,27 @@ mod tests {
         assert_eq!(
             snooper.lookup(client_b, ip),
             SnoopLookup::Unique(Arc::from("b.example"))
+        );
+    }
+
+    #[test]
+    fn snooper_contains_matches_normalized_candidates_and_rejects_unlisted_names() {
+        let snooper = DnsSnooper::new(10);
+        let ip: IpAddr = "93.184.216.34".parse().unwrap();
+        let client_a: IpAddr = "192.168.1.10".parse().unwrap();
+        let client_b: IpAddr = "192.168.1.11".parse().unwrap();
+        snooper.record(client_a, ip, "a.example.", 60);
+        snooper.record(client_a, ip, "b.example", 60);
+
+        assert!(snooper.contains(client_a, ip, "A.EXAMPLE."));
+        assert!(snooper.contains(client_a, ip, "b.example"));
+        assert!(
+            !snooper.contains(client_a, ip, "decoy.example"),
+            "an unlisted SNI must not be treated as DNS-corroborated"
+        );
+        assert!(
+            !snooper.contains(client_b, ip, "a.example"),
+            "candidates must stay isolated per client"
         );
     }
 }

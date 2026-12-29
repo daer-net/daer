@@ -29,6 +29,7 @@ use crate::property::Protocol;
 pub struct NodeDialer {
     label: String,
     transport: NodeTransport,
+    disable_udp: bool,
     detour: Option<Arc<NodeDialer>>,
 }
 
@@ -56,31 +57,6 @@ impl fmt::Debug for NodeTransport {
     }
 }
 
-/// A link's diagnostic label, with credentials and query parameters removed.
-///
-/// `Debug` on a [`NodeDialer`] must never print a password. A node built from configuration
-/// already has a name or a `host:port` default; a node built from a link gets this instead of
-/// the raw string.
-fn safe_link_label(link: &str) -> String {
-    let Some((scheme, rest)) = link.split_once("://") else {
-        return link.to_owned();
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}")
-}
-
-/// The first hop's scheme when `link` is a chain, or `None` for a single link.
-fn chain_head_scheme(link: &str) -> Option<&str> {
-    let (head, rest) = link.split_once("->")?;
-    if !rest.contains("://") {
-        return None;
-    }
-    head.split_once("://").map(|(scheme, _)| scheme)
-}
-
 impl NodeDialer {
     /// Builds the transport directly from a typed configuration [`daer_config::Node`].
     pub fn from_node(
@@ -101,9 +77,6 @@ impl NodeDialer {
                     .map_err(|e| OutboundError::UnsupportedLink(e.to_string()))?;
                 NodeTransport::Proxy(ProxyTransport::new(proxy, options))
             }
-            daer_config::NodeEndpoint::Unsupported { scheme, .. } => Err(
-                OutboundError::UnsupportedLink(format!("unsupported protocol {scheme:?}")),
-            )?,
             endpoint => {
                 let dialer = ProxyDialer::from_node(endpoint, options)?;
                 NodeTransport::Protocol(Box::new(dialer))
@@ -112,80 +85,17 @@ impl NodeDialer {
         Ok(Self {
             label,
             transport,
+            disable_udp: node.link_options.disable_udp,
             detour: None,
         })
     }
 
     /// Builds the transport a node link describes.
     pub fn from_link(link: &str, options: DialerOptions) -> Result<Self, OutboundError> {
-        let link = link.trim();
-        let label = safe_link_label(link);
-        if link.is_empty() || link == "direct" || link.starts_with("direct://") {
-            return Err(OutboundError::UnsupportedLink(
-                "`direct` is a routing verdict, not a node link".to_owned(),
-            ));
-        }
-
-        if let Some(scheme) = chain_head_scheme(link) {
-            return Err(OutboundError::UnsupportedLink(format!(
-                "chained links (`a -> b`) are not implemented; use a `[[node]]` with `detour = \"<name>\"`; {scheme:?} is the first hop of a chain this build would otherwise silently ignore"
-            )));
-        }
-
-        let Some((scheme, _)) = link.split_once("://") else {
-            return Err(OutboundError::UnsupportedLink(format!(
-                "{link:?} has no scheme"
-            )));
-        };
-
-        if scheme.eq_ignore_ascii_case("ss")
-            || scheme.eq_ignore_ascii_case("shadowsocks")
-            || scheme.eq_ignore_ascii_case("trojan")
-            || scheme.eq_ignore_ascii_case("trojan-go")
-            || scheme.eq_ignore_ascii_case("anytls")
-            || scheme.eq_ignore_ascii_case("hysteria2")
-            || scheme.eq_ignore_ascii_case("hy2")
-            || scheme.eq_ignore_ascii_case("vless")
-        {
-            let dialer = ProxyDialer::from_link(link, options)?;
-            return Ok(Self {
-                label,
-                transport: NodeTransport::Protocol(Box::new(dialer)),
-                detour: None,
-            });
-        }
-
-        let (link_clean, _fragment) = match link.split_once('#') {
-            Some((before, frag)) => (before, Some(frag)),
-            None => (link, None),
-        };
-
-        let normalized = match scheme.to_ascii_lowercase().as_str() {
-            "socks" | "socks5" | "socks5h" => {
-                format!("socks5://{}", &link_clean[scheme.len() + 3..])
-            }
-            "http" => link_clean.to_owned(),
-            "https" => {
-                return Err(OutboundError::UnsupportedLink(
-                    "https proxies (TLS to the proxy) are not supported yet; \
-                     use http:// or socks5://"
-                        .to_owned(),
-                ));
-            }
-            other => {
-                return Err(OutboundError::UnsupportedLink(format!(
-                    "unsupported protocol {other:?}"
-                )));
-            }
-        };
-
-        let proxy = Proxy::parse(&normalized)
-            .map_err(|error| OutboundError::UnsupportedLink(error.to_string()))?;
-        Ok(Self {
-            label,
-            transport: NodeTransport::Proxy(ProxyTransport::new(proxy, options)),
-            detour: None,
-        })
+        let mut node =
+            daer_config::Node::from_link(link).map_err(OutboundError::UnsupportedLink)?;
+        node.name = None;
+        Self::from_node(&node, options)
     }
 
     /// Attaches the outbound that carries this node's server leg.
@@ -307,6 +217,9 @@ impl NodeDialer {
     /// carry datagrams through it.
     #[must_use]
     pub fn datagram(&self) -> Option<Arc<dyn DatagramConnector>> {
+        if self.disable_udp {
+            return None;
+        }
         match &self.transport {
             NodeTransport::Proxy(dialer) => dialer.datagram_connector(),
             NodeTransport::Protocol(dialer) => dialer.datagram_connector(),
@@ -318,6 +231,9 @@ impl NodeDialer {
         &self,
         destination: std::net::SocketAddr,
     ) -> DatagramAdmission<Arc<dyn DatagramConnector>> {
+        if self.disable_udp {
+            return DatagramAdmission::Unsupported;
+        }
         match &self.transport {
             NodeTransport::Proxy(dialer) => dialer
                 .datagram_connector()
@@ -649,6 +565,47 @@ mod tests {
     }
 
     #[test]
+    fn uri_udp_policy_agrees_with_both_connector_paths() {
+        let destination = "192.0.2.1:53".parse().unwrap();
+        for (query, allowed) in [
+            ("udp=0", false),
+            ("udp=false", false),
+            ("udp=1", true),
+            ("other=1#udp=0", true),
+        ] {
+            let link = format!("ss://YWVzLTI1Ni1nY206cHc@192.0.2.1:8388?{query}");
+            let node = daer_config::Node::from_link(&link).unwrap();
+            assert_eq!(crate::Property::from_node(&node).udp, allowed);
+            for dialer in [
+                NodeDialer::from_node(&node, options()).unwrap(),
+                NodeDialer::from_link(&link, options()).unwrap(),
+            ] {
+                assert_eq!(dialer.datagram().is_some(), allowed);
+                assert_eq!(
+                    matches!(
+                        dialer.datagram_for(destination),
+                        DatagramAdmission::Forward(_)
+                    ),
+                    allowed
+                );
+            }
+        }
+        for query in ["udp=maybe", "udp=0&udp=1"] {
+            assert!(
+                daer_config::Node::from_link(&format!("socks5://localhost:1080?{query}")).is_err()
+            );
+        }
+        let http = daer_config::Node::from_link("http://localhost:8080?udp=1").unwrap();
+        assert!(!crate::Property::from_node(&http).udp);
+        assert!(
+            NodeDialer::from_node(&http, options())
+                .unwrap()
+                .datagram()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn direct_links_are_routing_verdicts_not_node_links() {
         for link in ["", "direct", "direct://local"] {
             let error = NodeDialer::from_link(link, options()).expect_err("must fail");
@@ -687,13 +644,13 @@ mod tests {
         let error =
             NodeDialer::from_link("https://127.0.0.1:8443", options()).expect_err("must fail");
         assert!(matches!(error, OutboundError::UnsupportedLink(_)));
-        assert!(error.to_string().contains("not supported yet"), "{error}");
-
-        let error = NodeDialer::from_link("vmess://xyz", options()).expect_err("must fail");
         assert!(
             error.to_string().contains("unsupported protocol"),
             "{error}"
         );
+
+        let error = NodeDialer::from_link("vmess://xyz", options()).expect_err("must fail");
+        assert!(error.to_string().contains("vmess"), "{error}");
 
         let error = NodeDialer::from_link("127.0.0.1:1080", options()).expect_err("must fail");
         assert!(error.to_string().contains("no scheme"), "{error}");

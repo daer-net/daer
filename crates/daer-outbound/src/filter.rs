@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Group filters: `filter: name(...) && subtag(...)`.
-//!
-//! Port of `component/outbound/filter.go`. Each `filter:` line is a conjunction
-//! of functions; a node is selected by the first line that hits. Within one
-//! function the parameters are a disjunction, and `!` inverts the function.
-//!
-//! `name` accepts `key: regex`, `key: keyword`, and a bare value (exact match).
-//! `subtag` accepts `key: regex` and a bare value; `keyword` is not part of the
-//! Go grammar and is rejected here too.
-//!
-//! Regexes use Rust's `regex` crate. Go's `regexp2` is a backtracking engine, so
-//! patterns that rely on backreferences or lookaround cannot be written here;
-//! everything in the documented filter examples works unchanged.
+//! Group filters match typed properties. The first matching line supplies the annotation.
+//! Conditions on one line are conjunctive. Values within one condition are alternatives.
 
 use std::fmt;
 
@@ -101,7 +90,11 @@ impl Annotation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterInput {
     Name,
+    Remark,
     Subscription,
+    Server,
+    Protocol,
+    Udp,
 }
 
 #[derive(Debug)]
@@ -176,15 +169,25 @@ impl FilterSet {
     /// With no filters every node matches with a default annotation, which is
     /// `FilterAndAnnotate`'s early return in Go. `None` means the node is not
     /// selected by the group.
-    pub fn matches(&self, name: &str, subscription_name: &str) -> Option<Annotation> {
+    pub fn matches(&self, property: &crate::Property) -> Option<Annotation> {
         if self.lines.is_empty() {
             return Some(Annotation::default());
         }
         for line in &self.lines {
             let hit = line.functions.iter().all(|function| {
                 let subject = match function.input {
-                    FilterInput::Name => name,
-                    FilterInput::Subscription => subscription_name,
+                    FilterInput::Name => &property.name,
+                    FilterInput::Remark => &property.remark,
+                    FilterInput::Subscription => &property.subscription_name,
+                    FilterInput::Server => &property.server,
+                    FilterInput::Protocol => property.protocol.as_str(),
+                    FilterInput::Udp => {
+                        if property.udp {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                    }
                 };
                 let matched = function
                     .matchers
@@ -203,7 +206,11 @@ impl FilterSet {
 fn compile_function(function: &Function) -> Result<FilterFunction, FilterError> {
     let input = match function.name.as_str() {
         "name" => FilterInput::Name,
-        "sub" | "subtag" | "subscription" => FilterInput::Subscription,
+        "remark" => FilterInput::Remark,
+        "server" => FilterInput::Server,
+        "protocol" => FilterInput::Protocol,
+        "udp" => FilterInput::Udp,
+        "sub" => FilterInput::Subscription,
         other => return Err(FilterError::UnsupportedInput(other.to_owned())),
     };
 
@@ -215,6 +222,13 @@ fn compile_function(function: &Function) -> Result<FilterFunction, FilterError> 
                 function: function.name.clone(),
                 key: param.key.clone(),
             })?;
+        if input == FilterInput::Udp
+            && (!param.key.is_empty() || !matches!(value, "true" | "false"))
+        {
+            return Err(FilterError::UnsupportedInput(
+                "udp expects true or false".into(),
+            ));
+        }
         let matcher = match (input, param.key.as_str()) {
             (_, "regex") => {
                 Matcher::Regex(Regex::new(value).map_err(|error| FilterError::BadRegex {
@@ -222,7 +236,9 @@ fn compile_function(function: &Function) -> Result<FilterFunction, FilterError> 
                     message: error.to_string(),
                 })?)
             }
-            (FilterInput::Name, "keyword") => Matcher::Keyword(value.to_owned()),
+            (FilterInput::Name | FilterInput::Remark, "keyword") => {
+                Matcher::Keyword(value.to_owned())
+            }
             (_, "") => Matcher::Exact(value.to_owned()),
             (_, key) => {
                 return Err(FilterError::UnsupportedKey {
@@ -255,6 +271,13 @@ mod tests {
             .collect()
     }
 
+    fn property(name: &str, subscription_name: &str) -> crate::Property {
+        let mut node = daer_config::Node::from_link("socks5://127.0.0.1:1080").unwrap();
+        node.name = Some(name.into());
+        node.subscription = Some(subscription_name.into());
+        crate::Property::from_node(&node)
+    }
+
     fn compile_set(src: &str) -> FilterSet {
         let filters = filters(src);
         let annotations = vec![Vec::new(); filters.len()];
@@ -265,59 +288,89 @@ mod tests {
     fn no_filters_matches_everything() {
         let set = compile_set("");
         assert!(set.is_empty());
-        assert_eq!(set.matches("anything", "any"), Some(Annotation::default()));
+        assert_eq!(
+            set.matches(&property("anything", "any")),
+            Some(Annotation::default())
+        );
     }
 
     #[test]
     fn name_exact_keyword_and_regex() {
         let set = compile_set("filter: name(HK_node)");
-        assert!(set.matches("HK_node", "").is_some());
-        assert!(set.matches("hk_node", "").is_none());
+        assert!(set.matches(&property("HK_node", "")).is_some());
+        assert!(set.matches(&property("hk_node", "")).is_none());
 
         let set = compile_set("filter: name(keyword: HK)");
-        assert!(set.matches("my_HK_node", "").is_some());
-        assert!(set.matches("US_node", "").is_none());
+        assert!(set.matches(&property("my_HK_node", "")).is_some());
+        assert!(set.matches(&property("US_node", "")).is_none());
 
         let set = compile_set("filter: name(regex: '^HK[0-9]+$')");
-        assert!(set.matches("HK12", "").is_some());
-        assert!(set.matches("HK", "").is_none());
+        assert!(set.matches(&property("HK12", "")).is_some());
+        assert!(set.matches(&property("HK", "")).is_none());
+    }
+
+    #[test]
+    fn remark_filter_preserves_flags_and_does_not_match_the_subscription_namespace() {
+        let set = compile_set(
+            "filter: sub(hk) && !remark(regex: '(?i)香港|🇭🇰|hong[ _-]*kong|(^|[^a-z])hkg?([^a-z]|$)')",
+        );
+        for (label, eligible) in [
+            ("香港01", false),
+            ("%F0%9F%87%AD%F0%9F%87%B0", false),
+            ("Hong%20Kong", false),
+            ("HK01", false),
+            ("CN-HKG", false),
+            ("Japan", true),
+            ("Ashkabad", true),
+        ] {
+            let mut node =
+                daer_config::Node::from_link(&format!("socks5://127.0.0.1:1080#{label}")).unwrap();
+            node.name = Some("@hk:node-1".into());
+            node.subscription = Some("hk".into());
+            assert_eq!(
+                set.matches(&crate::Property::from_node(&node)).is_some(),
+                eligible,
+                "{label}"
+            );
+        }
     }
 
     #[test]
     fn params_inside_a_function_are_or_ed() {
         let set = compile_set("filter: name(HK_node, US_node)");
-        assert!(set.matches("HK_node", "").is_some());
-        assert!(set.matches("US_node", "").is_some());
-        assert!(set.matches("SG_node", "").is_none());
+        assert!(set.matches(&property("HK_node", "")).is_some());
+        assert!(set.matches(&property("US_node", "")).is_some());
+        assert!(set.matches(&property("SG_node", "")).is_none());
     }
 
     #[test]
     fn functions_inside_a_line_are_and_ed() {
-        let set = compile_set("filter: name(keyword: HK) && subtag(mysub)");
-        assert!(set.matches("my_HK_node", "mysub").is_some());
-        assert!(set.matches("my_HK_node", "other").is_none());
+        let set = compile_set("filter: name(keyword: HK) && sub(mysub)");
+        assert!(set.matches(&property("my_HK_node", "mysub")).is_some());
+        assert!(set.matches(&property("my_HK_node", "other")).is_none());
 
-        let set_sub = compile_set("filter: name(keyword: HK) && sub(mysub)");
-        assert!(set_sub.matches("my_HK_node", "mysub").is_some());
-        assert!(set_sub.matches("my_HK_node", "other").is_none());
-
-        let set_full = compile_set("filter: subscription(mysub)");
-        assert!(set_full.matches("any_node", "mysub").is_some());
+        for alias in ["subtag", "subscription"] {
+            let retired = filters(&format!("{alias}(mysub)"));
+            assert!(matches!(
+                FilterSet::compile(&retired, &[Vec::new()]),
+                Err(FilterError::UnsupportedInput(_))
+            ));
+        }
     }
 
     #[test]
     fn negation_inverts_a_function() {
-        let set = compile_set("filter: subtag(my_sub) && !name(keyword: 'ExpireAt:')");
-        assert!(set.matches("HK_node", "my_sub").is_some());
-        assert!(set.matches("ExpireAt: 2026", "my_sub").is_none());
+        let set = compile_set("filter: sub(my_sub) && !name(keyword: 'ExpireAt:')");
+        assert!(set.matches(&property("HK_node", "my_sub")).is_some());
+        assert!(set.matches(&property("ExpireAt: 2026", "my_sub")).is_none());
     }
 
     #[test]
     fn lines_are_or_ed() {
         let set = compile_set("filter: name(HK_node)\n    filter: name(US_node)");
-        assert!(set.matches("HK_node", "").is_some());
-        assert!(set.matches("US_node", "").is_some());
-        assert!(set.matches("SG_node", "").is_none());
+        assert!(set.matches(&property("HK_node", "")).is_some());
+        assert!(set.matches(&property("US_node", "")).is_some());
+        assert!(set.matches(&property("SG_node", "")).is_none());
     }
 
     #[test]
@@ -328,11 +381,15 @@ mod tests {
         let annotations = vec![vec![Param::literal("add_latency", "-500ms")], Vec::new()];
         let set = FilterSet::compile(&filters, &annotations).expect("compiles");
         assert_eq!(
-            set.matches("HK_node", "").expect("hit").add_latency,
+            set.matches(&property("HK_node", ""))
+                .expect("hit")
+                .add_latency,
             TimeSpan::from_millis(-500)
         );
         assert_eq!(
-            set.matches("US_node", "").expect("hit").add_latency,
+            set.matches(&property("US_node", ""))
+                .expect("hit")
+                .add_latency,
             TimeSpan::ZERO
         );
     }
@@ -346,7 +403,7 @@ mod tests {
             "{error}"
         );
 
-        let error = FilterSet::compile(&filters("filter: subtag(keyword: x)"), &[Vec::new()])
+        let error = FilterSet::compile(&filters("filter: sub(keyword: x)"), &[Vec::new()])
             .expect_err("must fail");
         assert!(
             error.to_string().contains("unsupported filter key"),

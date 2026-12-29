@@ -94,8 +94,8 @@ subsystem with the requirement**, not the shared library that happened to have i
 - `daer-dns` and `daer-routing` each parse a `kind:value` spelling. They accept overlapping but
   not identical grammars, deliberately. A single shared parser would be the same mistake in the
   other direction.
-- `DomainTable::patterns()` reports canonical spellings derived from the table, not the literal
-  text an operator typed. Diagnostics show what will be matched.
+- `DomainTable::iter_spellings()` lazily derives canonical spellings from the table rather
+  than storing the literal text an operator typed ([ADR-0067](0067-shared-zero-copy-rule-indices.md)). Diagnostics show what will be matched without materializing a `Box<str>` per rule.
 
 ## Enforcement
 

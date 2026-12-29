@@ -2,40 +2,22 @@
 
 //! Subscription fetching and decoding.
 //!
-//! A subscription is a URL that returns a list of node links. The wire formats in
-//! the wild, in the order they must be tried:
-//!
-//! 1. **plain text** — one link per line;
-//! 2. **base64** — the whole body is a base64 blob whose decode is (1); both the
-//!    standard and the URL-safe alphabet are in use, with and without padding;
-//! 3. **SIP008** — a JSON document (`{"version":1,"servers":[…]}`), whose entries
-//!    are shadowsocks servers rather than links.
-//!
-//! # Design rules
-//!
-//! * **A fetch that fails never replaces a good cache.** A subscription server
-//!   that returns an HTML error page, a captive-portal redirect, or a truncated
-//!   body must not overwrite the last working node list — an operator's proxy
-//!   would break at the next restart for a reason that has nothing to do with them.
-//! * **Decoding is not guessing.** Each format is tried by its own parser and a
-//!   body that matches none is reported with what was tried, not silently treated
-//!   as an empty list.
-//! * **Parsing is the existing parsers.** A node from a subscription goes through
-//!   the same strict link parsing as an inline `[[node]]`, so a subscription cannot
-//!   smuggle in a protocol shape that the inline path would reject.
-//! * **Credentials never enter a log line or an error.** The URL carries a token;
-//!   every error path reports the subscription's *tag*, never its URL.
+//! Decode SIP008 JSON, plain link lists or base64-wrapped lists. The control plane
+//! validates candidate membership before publishing a snapshot (ADR-0062). Treat
+//! links, response bodies and request URLs as credentials in diagnostics.
 
 use std::fmt;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use netune::{Client, RequestHead, SocketConfig};
+use serde::{Deserialize, Serialize};
 
 /// Which wire format a subscription body was decoded from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Format {
     Plain,
     Base64,
@@ -57,12 +39,17 @@ impl Format {
 pub enum SubscriptionError {
     /// The HTTP fetch failed.
     Fetch(String),
+    NoSupportedNodes,
     /// The response was not a success status.
     Status(u16),
     /// The body was larger than the configured cap.
-    TooLarge { limit: usize },
+    TooLarge {
+        limit: usize,
+    },
     /// None of the three formats matched.
-    Undecodable { detail: String },
+    Undecodable {
+        detail: String,
+    },
     /// The cache could not be read or written.
     Cache(String),
 }
@@ -70,6 +57,7 @@ pub enum SubscriptionError {
 impl fmt::Display for SubscriptionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoSupportedNodes => f.write_str("no supported subscription nodes"),
             Self::Fetch(message) => write!(f, "fetch failed: {message}"),
             Self::Status(status) => write!(f, "server answered HTTP {status}"),
             Self::TooLarge { limit } => {
@@ -86,7 +74,7 @@ impl std::error::Error for SubscriptionError {}
 /// Traffic and expiration info parsed from the `subscription-userinfo` HTTP header.
 ///
 /// Panels encode this as `upload=<bytes>; download=<bytes>; total=<bytes>; expire=<unix_secs>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionUserInfo {
     pub upload: Option<u64>,
     pub download: Option<u64>,
@@ -143,7 +131,7 @@ impl SubscriptionUserInfo {
 }
 
 /// Optional metadata carried by a subscription response (body headers or HTTP headers).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubscriptionMetadata {
     /// `REMARKS=...` line in the subscription body.
     pub remarks: Option<String>,
@@ -336,41 +324,10 @@ pub fn decode(body: &[u8]) -> Result<Decoded, SubscriptionError> {
 
     Err(SubscriptionError::Undecodable {
         detail: format!(
-            "{} bytes; tried SIP008 JSON, plain link lines and base64. \
-             The body starts with {:?}",
-            body.len(),
-            preview(body)
+            "{} bytes, tried SIP008 JSON, plain link lines and base64",
+            body.len()
         ),
     })
-}
-
-fn preview(body: &[u8]) -> String {
-    let end = body.len().min(48);
-    // Lossy on purpose: this is a diagnostic about a response that is already wrong.
-    String::from_utf8_lossy(&body[..end])
-        .chars()
-        .map(|ch| if ch.is_control() { '.' } else { ch })
-        .collect()
-}
-
-/// Normalizes common real-world subscription link quirks before strict parsing.
-///
-/// In the wild, panels often omit `&fp=` from VLESS REALITY links because mainstream clients
-/// default it to `chrome`.
-#[must_use]
-pub fn normalize_link(url: &str) -> String {
-    let url = url.trim();
-    if url.starts_with("vless://") && url.contains("security=reality") && !url.contains("fp=") {
-        if let Some((before, frag)) = url.split_once('#') {
-            let sep = if before.contains('?') { "&" } else { "?" };
-            format!("{before}{sep}fp=chrome#{frag}")
-        } else {
-            let sep = if url.contains('?') { "&" } else { "?" };
-            format!("{url}{sep}fp=chrome")
-        }
-    } else {
-        url.to_owned()
-    }
 }
 
 /// Parses a body as one link per line.
@@ -525,6 +482,41 @@ fn encode_percent(input: &str) -> String {
     out
 }
 
+/// Preserve input order including rejected slots so replay assigns identical IDs.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub format: Format,
+    pub rejected: usize,
+    pub links: Vec<String>,
+    pub metadata: SubscriptionMetadata,
+    pub fetched_at: u64,
+}
+
+impl Snapshot {
+    pub fn new(decoded: Decoded) -> Self {
+        Self {
+            format: decoded.format,
+            rejected: decoded.rejected.len(),
+            links: decoded.links,
+            metadata: decoded.metadata,
+            fetched_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
+}
+
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("link_count", &self.links.len())
+            .field("fetched_at", &self.fetched_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The on-disk cache for one subscription.
 ///
 /// The cache is keyed by the subscription's tag, not by its URL: the URL carries a
@@ -560,33 +552,28 @@ impl Cache {
     /// A cache that exists but cannot be read is an error, not a miss: silently
     /// falling back to "no nodes" would hide a permissions problem behind an empty
     /// group.
-    pub fn read(&self) -> Result<Option<Vec<String>>, SubscriptionError> {
+    pub fn read(&self) -> Result<Option<Snapshot>, SubscriptionError> {
         let path = self.path();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let links: Vec<String> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                    .map(str::to_owned)
-                    .collect();
-                Ok(Some(links))
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(SubscriptionError::Cache(format!(
+                    "cannot read {}: {error}",
+                    path.display()
+                )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(SubscriptionError::Cache(format!(
-                "cannot read {}: {error}",
+        };
+        serde_json::from_str(&text).map(Some).map_err(|_| {
+            SubscriptionError::Cache(format!(
+                "invalid snapshot at {}, refresh the subscription online",
                 path.display()
-            ))),
-        }
+            ))
+        })
     }
 
-    /// Writes `links`, replacing the previous contents atomically.
-    ///
-    /// # Errors
-    ///
-    /// Reported rather than swallowed: a cache that silently fails to write is
-    /// discovered at the next restart, when the nodes are already gone.
-    pub fn write(&self, links: &[String]) -> Result<(), SubscriptionError> {
+    /// Atomically replace a snapshot with a private file in the same directory.
+    pub fn write(&self, snapshot: &Snapshot) -> Result<(), SubscriptionError> {
         std::fs::create_dir_all(&self.directory).map_err(|error| {
             SubscriptionError::Cache(format!(
                 "cannot create {}: {error}",
@@ -607,190 +594,38 @@ impl Cache {
         let path = self.path();
         // A temp file in the same directory, then a rename: a crash mid-write must
         // not leave a truncated cache that the next start believes.
-        let temporary = path.with_extension("sub.tmp");
-        let mut text = String::new();
-        for link in links {
-            text.push_str(link);
-            text.push('\n');
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true).mode(0o600);
-        let mut file = options.open(&temporary).map_err(|error| {
-            SubscriptionError::Cache(format!("cannot open {}: {error}", temporary.display()))
-        })?;
-        file.write_all(text.as_bytes()).map_err(|error| {
-            SubscriptionError::Cache(format!("cannot write {}: {error}", temporary.display()))
-        })?;
-        file.sync_all().map_err(|error| {
-            SubscriptionError::Cache(format!("cannot sync {}: {error}", temporary.display()))
-        })?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).map_err(
-            |error| {
-                SubscriptionError::Cache(format!(
-                    "cannot make {} private: {error}",
-                    temporary.display()
-                ))
-            },
-        )?;
-        std::fs::rename(&temporary, &path).map_err(|error| {
-            SubscriptionError::Cache(format!("cannot rename into {}: {error}", path.display()))
-        })?;
-        Ok(())
-    }
-}
-
-/// Keeps a tag usable as a file name.
-fn sanitize_tag(tag: &str) -> String {
-    // Dots are allowed inside a name but never as a whole component, so a run of
-    // them is collapsed to one underscore. That makes `..`, `../..` and a leading
-    // dot all inert without making ordinary tags (`my.sub`) unrecognizable.
-    let mut cleaned = String::with_capacity(tag.len());
-    let mut run = 0usize;
-    for ch in tag.chars() {
-        if ch == '.' {
-            run += 1;
-            continue;
-        }
-        if run > 0 {
-            cleaned.push('.');
-            run = 0;
-        }
-        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-            cleaned.push(ch);
-        } else {
-            cleaned.push('_');
-        }
-    }
-    let cleaned = cleaned.trim_matches('.').to_owned();
-    if cleaned.is_empty() {
-        "subscription".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-/// Resolves every declared subscription into node links.
-///
-/// `persist` subscriptions fall back to their cache when the fetch fails; the fetch
-/// result is written to the cache **only when it produced at least one node**, so a
-/// failing endpoint cannot destroy the last good copy.
-pub async fn resolve(
-    subscriptions: &[daer_config::Subscription],
-    cache_directory: Option<&Path>,
-    timeout: Duration,
-    socket_config: SocketConfig,
-) -> Vec<ResolvedSubscription> {
-    let mut resolved = Vec::with_capacity(subscriptions.len());
-    for subscription in subscriptions {
-        let name = subscription
-            .name
-            .clone()
-            .unwrap_or_else(|| "subscription".to_owned());
-        let cache = cache_directory
-            .filter(|_| subscription.persist)
-            .map(|directory| Cache::new(directory, &name));
-
-        let outcome = fetch(&subscription.url, timeout, socket_config.clone()).await;
-        let entry = match outcome {
-            Ok(decoded) => {
-                // Persist only a result that is worth restoring.
-                if let Some(cache) = &cache
-                    && !decoded.links.is_empty()
-                {
-                    let _ = cache.write(&decoded.links);
-                }
-                ResolvedSubscription {
-                    name,
-                    detour: subscription.detour.clone(),
-                    format: Some(decoded.format),
-                    links: decoded.links,
-                    rejected: decoded.rejected,
-                    metadata: decoded.metadata,
-                    error: None,
-                    from_cache: false,
-                }
-            }
-            Err(error) => {
-                // The fetch failed. A cache is exactly what it is for.
-                // A cache that cannot be read is treated as a miss here: the fetch
-                // error is the actionable one, and it is reported either way.
-                let cached: Option<Vec<String>> = match cache.as_ref() {
-                    Some(cache) => match cache.read() {
-                        Ok(Some(links)) if !links.is_empty() => Some(links),
-                        _ => None,
-                    },
-                    None => None,
-                };
-                match cached {
-                    Some(links) => ResolvedSubscription {
-                        name,
-                        detour: subscription.detour.clone(),
-                        format: None,
-                        links,
-                        rejected: Vec::new(),
-                        metadata: SubscriptionMetadata::default(),
-                        error: Some(error),
-                        from_cache: true,
-                    },
-                    None => ResolvedSubscription {
-                        name,
-                        detour: subscription.detour.clone(),
-                        format: None,
-                        links: Vec::new(),
-                        rejected: Vec::new(),
-                        metadata: SubscriptionMetadata::default(),
-                        error: Some(error),
-                        from_cache: false,
-                    },
-                }
-            }
+        let temporary = path.with_extension(format!("sub.{:016x}.tmp", fastrand::u64(..)));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| {
+                SubscriptionError::Cache(format!("cannot create temporary cache: {error}"))
+            })?;
+        let mut publish = || -> std::io::Result<()> {
+            let mut writer = std::io::BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, snapshot)?;
+            writer.flush()?;
+            drop(writer);
+            file.sync_all()?;
+            std::fs::rename(&temporary, &path)?;
+            std::fs::File::open(&self.directory)?.sync_all()
         };
-        resolved.push(entry);
-    }
-    resolved
-}
-
-/// What happened to one subscription.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedSubscription {
-    pub name: String,
-    /// The detour applied to every node this subscription contributes.
-    pub detour: Option<String>,
-    pub format: Option<Format>,
-    pub links: Vec<String>,
-    pub rejected: Vec<String>,
-    /// Optional metadata reported by the subscription endpoint.
-    pub metadata: SubscriptionMetadata,
-    /// Set when the fetch failed, even if a cache rescued the node list.
-    pub error: Option<SubscriptionError>,
-    /// True when the links came from the cache rather than this fetch.
-    pub from_cache: bool,
-}
-
-impl ResolvedSubscription {
-    #[must_use]
-    pub fn is_usable(&self) -> bool {
-        !self.links.is_empty()
+        publish().map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            SubscriptionError::Cache(format!("cannot publish {}: {error}", path.display()))
+        })
     }
 }
 
-impl fmt::Display for ResolvedSubscription {
-    /// One line, safe to log: the name and the outcome, never the URL or a node.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {} node(s)", self.name, self.links.len())?;
-        if let Some(format) = self.format {
-            write!(f, " [{}]", format.as_str())?;
-        }
-        if self.from_cache {
-            write!(f, " (from cache)")?;
-        }
-        if !self.rejected.is_empty() {
-            write!(f, ", {} rejected", self.rejected.len())?;
-        }
-        match &self.error {
-            Some(error) => write!(f, " — {error}"),
-            None => Ok(()),
-        }
+/// Preserve distinct subscription namespaces, including Unicode tags (ADR-0058).
+fn sanitize_tag(tag: &str) -> String {
+    let encoded = encode_percent(tag);
+    if encoded.starts_with('.') || encoded.contains("..") {
+        encoded.replace('.', "%2E")
+    } else {
+        encoded
     }
 }
 
@@ -885,8 +720,8 @@ mod tests {
         assert!(message.contains("SIP008"), "{message}");
         assert!(message.contains("base64"), "{message}");
         assert!(
-            message.contains("html"),
-            "the preview must identify the body: {message}"
+            !message.contains("html"),
+            "never echo an untrusted body: {message}"
         );
     }
 
@@ -927,10 +762,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         let cache = Cache::new(&directory, "my_sub");
 
-        assert_eq!(cache.read().expect("read"), None, "a miss is not an error");
+        assert!(cache.read().expect("read").is_none());
         let links = vec!["ss://a@1.2.3.4:8388#one".to_owned()];
-        cache.write(&links).expect("writes");
-        assert_eq!(cache.read().expect("read"), Some(links));
+        cache
+            .write(&Snapshot {
+                links: links.clone(),
+                metadata: SubscriptionMetadata::default(),
+                format: Format::Plain,
+                rejected: 0,
+                fetched_at: 1,
+            })
+            .expect("writes");
+        assert_eq!(cache.read().expect("read").expect("present").links, links);
         let directory_mode = std::fs::metadata(&directory)
             .expect("cache directory metadata")
             .permissions()
@@ -953,26 +796,22 @@ mod tests {
         assert!(!path.contains(".."), "{path}");
         assert!(path.starts_with("/tmp/daer-cache/"), "{path}");
         assert_eq!(
-            path, "/tmp/daer-cache/_._etc_passwd.sub",
+            path, "/tmp/daer-cache/%2E%2E%2F%2E%2E%2Fetc%2Fpasswd.sub",
             "dots are kept inside a name but never as a component"
         );
     }
 
     #[test]
-    fn the_token_in_a_url_never_reaches_a_display() {
-        let entry = ResolvedSubscription {
-            name: "sub".to_owned(),
-            detour: None,
-            format: Some(Format::Base64),
-            links: vec!["ss://a@1.2.3.4:8388".to_owned()],
-            rejected: Vec::new(),
-            metadata: SubscriptionMetadata::default(),
-            error: Some(SubscriptionError::Fetch("connection refused".to_owned())),
-            from_cache: false,
-        };
-        let rendered = entry.to_string();
-        assert!(rendered.contains("sub"), "{rendered}");
-        assert!(!rendered.contains("http"), "{rendered}");
+    fn different_subscription_names_never_share_an_escaped_key() {
+        for (left, right) in [
+            ("香港", "日本"),
+            ("a.b", "a..b"),
+            ("a+b", "a_b"),
+            ("a+b", "a%2Bb"),
+        ] {
+            assert_ne!(sanitize_tag(left), sanitize_tag(right));
+        }
+        assert_eq!(sanitize_tag("my.sub"), "my.sub");
     }
 
     #[test]

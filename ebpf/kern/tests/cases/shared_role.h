@@ -65,3 +65,100 @@ int testcheck_wan_lan_ingress_unsupported_l4_passthrough(struct __sk_buff *skb)
 {
 	return check_status_and_mark(skb, DAER_TC_PASS, 0);
 }
+
+// SO_MARK loop-evasion & privileged bypass ([INV-MARK-01]): when cgroup hooks
+// record a foreign PID (such as `sudo daer probe`) in cookie_pid_map, setting
+// skb->mark == PARAM.socket_mark must still bypass WAN egress interception for
+// both TCP and UDP.
+SEC("classifier/pktgen/wan_egress_tcp_socket_mark_bypasses_foreign_pid")
+int testpktgen_wan_egress_tcp_socket_mark_bypasses_foreign_pid(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192, 168, 10, 20), IPV4(45, 76, 47, 177), 24020, 443);
+}
+
+SEC("classifier/setup/wan_egress_tcp_socket_mark_bypasses_foreign_pid")
+int testsetup_wan_egress_tcp_socket_mark_bypasses_foreign_pid(struct __sk_buff *skb)
+{
+	struct pid_pname entry = {};
+	__u64 cookie = bpf_get_socket_cookie(skb);
+
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false);
+	entry.pid = PARAM.control_plane_pid + 1;
+	entry.last_seen_ns = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&cookie_pid_map, &cookie, &entry, BPF_ANY))
+		return DAER_TC_DROP;
+
+	skb->mark = PARAM.socket_mark;
+	int ret = tproxy_wan_egress_l2(skb);
+	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	return ret;
+}
+
+SEC("classifier/check/wan_egress_tcp_socket_mark_bypasses_foreign_pid")
+int testcheck_wan_egress_tcp_socket_mark_bypasses_foreign_pid(struct __sk_buff *skb)
+{
+	return check_status_and_mark(skb, DAER_TC_CONTINUE, PARAM.socket_mark);
+}
+
+SEC("classifier/pktgen/wan_egress_udp_socket_mark_bypasses_foreign_pid")
+int testpktgen_wan_egress_udp_socket_mark_bypasses_foreign_pid(struct __sk_buff *skb)
+{
+	return set_ipv4_udp_fastpath_with_dscp(
+		skb, IPV4(192, 168, 10, 21), IPV4(64, 176, 61, 202), 24021, 36000, 0);
+}
+
+SEC("classifier/setup/wan_egress_udp_socket_mark_bypasses_foreign_pid")
+int testsetup_wan_egress_udp_socket_mark_bypasses_foreign_pid(struct __sk_buff *skb)
+{
+	struct pid_pname entry = {};
+	__u64 cookie = bpf_get_socket_cookie(skb);
+
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false);
+	entry.pid = PARAM.control_plane_pid + 1;
+	entry.last_seen_ns = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&cookie_pid_map, &cookie, &entry, BPF_ANY))
+		return DAER_TC_DROP;
+
+	skb->mark = PARAM.socket_mark;
+	int ret = tproxy_wan_egress_l2(skb);
+	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	return ret;
+}
+
+SEC("classifier/check/wan_egress_udp_socket_mark_bypasses_foreign_pid")
+int testcheck_wan_egress_udp_socket_mark_bypasses_foreign_pid(struct __sk_buff *skb)
+{
+	return check_status_and_mark(skb, DAER_TC_CONTINUE, PARAM.socket_mark);
+}
+
+// Negative control: a foreign PID in cookie_pid_map with a non-matching mark
+// (including the legacy 0x100 bit) must NOT bypass WAN egress interception.
+SEC("classifier/pktgen/wan_egress_foreign_mark_with_foreign_pid_redirects")
+int testpktgen_wan_egress_foreign_mark_with_foreign_pid_redirects(struct __sk_buff *skb)
+{
+	return set_ipv4_tcp(skb, IPV4(192, 168, 10, 22), IPV4(45, 76, 47, 177), 24022, 443);
+}
+
+SEC("classifier/setup/wan_egress_foreign_mark_with_foreign_pid_redirects")
+int testsetup_wan_egress_foreign_mark_with_foreign_pid_redirects(struct __sk_buff *skb)
+{
+	struct pid_pname entry = {};
+	__u64 cookie = bpf_get_socket_cookie(skb);
+
+	set_routing_fallback(OUTBOUND_USER_DEFINED_MIN, false);
+	entry.pid = PARAM.control_plane_pid + 1;
+	entry.last_seen_ns = bpf_ktime_get_ns();
+	if (bpf_map_update_elem(&cookie_pid_map, &cookie, &entry, BPF_ANY))
+		return DAER_TC_DROP;
+
+	skb->mark = 0x100;
+	int ret = tproxy_wan_egress_l2(skb);
+	bpf_map_delete_elem(&cookie_pid_map, &cookie);
+	return ret;
+}
+
+SEC("classifier/check/wan_egress_foreign_mark_with_foreign_pid_redirects")
+int testcheck_wan_egress_foreign_mark_with_foreign_pid_redirects(struct __sk_buff *skb)
+{
+	return check_redirect_with_listener_l4proto(skb, IPPROTO_TCP);
+}

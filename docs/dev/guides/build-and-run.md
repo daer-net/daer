@@ -3,8 +3,8 @@
 How to build `daer` from source and run it on a development machine. This is the contributor
 view: it names the tasks that build and check the tree.
 
-An operator setting up a real box wants [Getting Started](../tutorials/getting-started.md) and
-[Deployment](../how-to/deployment.md) instead; they cover the redirect, the policy route and the
+An operator setting up a real box wants [Getting Started](../../tutorials/getting-started.md) and
+[Deployment](../../how-to/deployment.md) instead; they cover the redirect, the policy route and the
 systemd unit, which this page deliberately does not repeat.
 
 ---
@@ -61,7 +61,7 @@ cargo xtask ebpf
 ```
 
 That is exactly what `daer-datapath-*-src.tar.gz`'s `build-object.sh` does on an installed host;
-[Deployment § Build](../how-to/deployment.md#prebuilt-linux-artifacts) is the operator view.
+[Deployment § Build](../../how-to/deployment.md#prebuilt-linux-artifacts) is the operator view.
 
 `cargo xtask dist` is the release producer: it stages the same tree `cargo xtask install`
 writes, adds the distribution files, and emits the Linux tarball and the datapath source
@@ -87,7 +87,7 @@ sudo ./target/release/daer run   -c config.toml --object target/ebpf/datapath.bp
 
 `daer.example.toml` is the minimal starter configuration and validates offline with no network
 access. For progressive recipes covering subscriptions, rule sets, Fake-IP, and protocols, see
-the [Configuration Guide](../how-to/configuration/index.md).
+the [Configuration Guide](../../how-to/configuration/index.md).
 
 To ask what the daemon *would* do without touching the box, add `--dry-run`:
 
@@ -106,7 +106,7 @@ it, before binding the listeners. If the listener and the packet are in differen
 `bpf_sk_assign` can report success and the transport stack still answers `NO_SOCKET`; the
 namespace is a prerequisite, not an optimization.
 The host must already have the forwarding and martian sysctls listed in
-[`docs/how-to/deployment.md#host-sysctls`](../how-to/deployment.md#host-sysctls); the daemon
+[`docs/how-to/deployment.md#host-sysctls`](../../how-to/deployment.md#host-sysctls); the daemon
 checks them and refuses to change them.
 `nsenter --mount=/proc/$(systemctl show -p MainPID --value daer)/ns/mnt ip -n daer0ns link`
 and `... route` are the topology checks; the mount is private to the daemon, so the host's
@@ -178,7 +178,7 @@ DAER_NETNS_TEST=1 sudo --preserve-env=DAER_NETNS_TEST "$binary" \
 The tests skip with a reason when a fixture is missing. A skip is a fact on a laptop and a
 hole in CI, so the privileged CI jobs run the same binary and fail on the `skipped: ` line.
 The remaining non-test entry points are documented in
-[`scripts/README.md`](../../scripts/README.md).
+[`scripts/README.md`](../../../scripts/README.md).
 
 ## 5. Diagnosing a flow
 

@@ -292,21 +292,14 @@ fn describe_rule(set: &MatchSet, facts: &MatchFacts<'_>) -> String {
 /// trace would bury the answer in a megabyte of text and make the diagnostic
 /// useless at exactly the moment it is needed. The summary names the key, the
 /// count, and enough examples to identify the rule.
-fn describe_domain(patterns: &crate::domain::DomainTable) -> String {
+fn describe_domain(table: &crate::domain::DomainTable) -> String {
     const SHOWN: usize = 3;
-    let all = patterns.patterns();
-    let listed = if all.len() <= SHOWN {
-        all.iter()
-            .map(|pattern| pattern.as_ref())
-            .collect::<Vec<_>>()
-            .join(", ")
+    let total = table.rule_count();
+    let head: Vec<String> = table.iter_spellings().take(SHOWN).collect();
+    let listed = if total <= SHOWN {
+        head.join(", ")
     } else {
-        let head = all[..SHOWN]
-            .iter()
-            .map(|pattern| pattern.as_ref())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{head}, … ({} total)", all.len())
+        format!("{}, … ({total} total)", head.join(", "))
     };
     // One table holds full and suffix patterns together (ADR-0033), so there is no single key
     // to name; the patterns themselves carry their spelling.

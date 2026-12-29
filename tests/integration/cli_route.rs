@@ -396,6 +396,21 @@ fn a_pool_is_probed_concurrently_not_one_after_another() {
 /// thing it knows about the node — and it must not be echoed.
 #[test]
 fn a_link_this_build_cannot_parse_is_redacted_before_it_is_printed() {
+    let direct = daer_cmd()
+        .args([
+            "probe",
+            "node",
+            "tuic://user:hunter2@192.0.2.1:443#t",
+            "--list",
+        ])
+        .output()
+        .expect("runs daer probe node with a direct link");
+    assert!(!direct.status.success());
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("tuic://<redacted>"));
+    for stream in [&direct.stdout, &direct.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("hunter2"));
+    }
+
     let temp = TempDir::new("probe-redaction");
     let path = temp.path().join("sub.txt");
     fs::write(&path, "tuic://user:hunter2@192.0.2.1:443#t\n").expect("writes subscription");
@@ -674,4 +689,69 @@ action = "proxy"
     fs::write(&path, config.replace("flow = \"xtls-rprx-vision\"", "")).unwrap();
     let classic = query("192.0.2.1:443", true, "forward");
     assert_eq!(classic["selected"]["udp"], true);
+}
+
+#[test]
+fn route_cli_reports_pending_probe_for_offline_url_elections() {
+    let tmp = TempDir::new("pending-probe");
+    let path = tmp.path().join("config.toml");
+    let config = r#"
+[[node]]
+name = "n1"
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+
+[[node]]
+name = "n2"
+type = "socks5"
+server = "127.0.0.1"
+port = 1081
+
+[[group]]
+name = "pool"
+filters = []
+
+[[election]]
+name = "proxy"
+group = "pool"
+type = "min-moving-avg"
+mode = "url"
+url = "https://cp.cloudflare.com/generate_204"
+
+[routing]
+default = "proxy"
+"#;
+    fs::write(&path, config).unwrap();
+
+    let json_out = daer_cmd()
+        .args(["route", "--json", "192.0.2.1:443", "-c"])
+        .arg(&path)
+        .output()
+        .expect("runs daer route --json");
+    assert!(
+        !json_out.status.success(),
+        "unprobed URL election cannot certify forwarding offline"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&json_out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&json_out.stderr)));
+    assert_eq!(value["outcome"], "pending_probe", "{value}");
+    assert_eq!(value["actionable"], false, "{value}");
+
+    let human_out = daer_cmd()
+        .args(["route", "192.0.2.1:443", "-c"])
+        .arg(&path)
+        .output()
+        .expect("runs daer route");
+    assert!(!human_out.status.success());
+    let stdout = String::from_utf8(human_out.stdout).unwrap();
+    assert!(
+        stdout.contains("2 candidate(s) awaiting live URL health probes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("daer probe election proxy"), "{stdout}");
+    assert!(
+        !stdout.contains("has no electable node"),
+        "pending URL election must not masquerade as an empty/dead pool: {stdout}"
+    );
 }

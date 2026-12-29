@@ -67,7 +67,7 @@ operator-visible failure.
 
 ## Consequences
 
-The relay stays transport-only under [INV-RELAY-01](../dev/invariants.md).
+The relay stays transport-only under [INV-RELAY-01](../dev/standards/registry.md).
 The kernel routing program and the offline route verdict remain independent of
 runtime node selection. No new configuration key or netune API is required.
 
@@ -79,7 +79,7 @@ receive before sending.
 
 ## Loopback evidence motivating active feedback
 
-A controlled [Chrome experiment](../dev/testing.md#quic-fallback-experiment) on
+A controlled [Chrome experiment](../dev/guides/testing.md#quic-fallback-experiment) on
 2026-12-24 measured the delay from requesting a subresource to its first response
 byte. Each cell is the median in milliseconds across ten fresh profiles with
 Google Chrome 159.0.8154.112 on Linux. The final request used HTTP/1.1 over TLS.

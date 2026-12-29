@@ -229,6 +229,18 @@ impl Supervisor {
             idle.await;
         }
     }
+
+    /// Waits up to `timeout` for every tracked flow to finish.
+    ///
+    /// When `timeout` is zero, returns immediately without arming a timer (`true` only
+    /// when no flow is in flight), supporting instant datapath teardown on `SIGTERM`
+    /// (ADR-0066).
+    pub async fn drain_within(&self, timeout: std::time::Duration) -> bool {
+        if timeout.is_zero() {
+            return self.in_flight() == 0;
+        }
+        tokio::time::timeout(timeout, self.drain()).await.is_ok()
+    }
 }
 
 /// Cumulative admission statistics for the supervisor lifetime.
@@ -483,5 +495,25 @@ mod tests {
 
         assert_eq!(supervisor.in_flight(), 0);
         assert_eq!(supervisor.metrics().snapshot().panicked, 1);
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_drain_returns_immediately_even_with_in_flight_flows() {
+        let supervisor = Supervisor::new();
+        assert!(supervisor.drain_within(Duration::ZERO).await);
+
+        supervisor.spawn_tracked(daer_observe::FlowId::new(1), std::future::pending());
+        tokio::task::yield_now().await;
+        assert_eq!(supervisor.in_flight(), 1);
+
+        let started = std::time::Instant::now();
+        let drained = supervisor.drain_within(Duration::ZERO).await;
+        assert!(!drained, "an active flow is not drained at timeout=0");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "timeout=0 must return immediately without stalling: {:?}",
+            started.elapsed()
+        );
+        supervisor.begin_shutdown();
     }
 }

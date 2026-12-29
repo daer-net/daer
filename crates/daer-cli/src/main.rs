@@ -561,6 +561,8 @@ fn main() -> ExitCode {
                 json,
             } => block_on(async move {
                 probe::probe_node(probe::ProbeNodeOptions {
+                    method: daer_outbound::HttpMethod::Get,
+                    udp_dns: Vec::new(),
                     node,
                     all,
                     file,
@@ -626,6 +628,8 @@ fn main() -> ExitCode {
                     let node = args.join(" ");
                     block_on(async move {
                         probe::probe_node(probe::ProbeNodeOptions {
+                            method: daer_outbound::HttpMethod::Get,
+                            udp_dns: Vec::new(),
                             node,
                             all: false,
                             file: None,
@@ -1074,6 +1078,14 @@ async fn explain_route(
     let reason = match explanation.outcome {
         RouteOutcome::Forward => return Ok(()),
         RouteOutcome::RuleBlocked => "the flow would be blocked by a rule".to_owned(),
+        RouteOutcome::PendingProbe => {
+            let candidates = explanation.election_candidates.unwrap_or(0);
+            format!(
+                "election {:?} has {candidates} candidate(s) awaiting live URL health probes \
+                 (run `daer probe election {}` or `daer status --elections`)",
+                explanation.outbound.name, explanation.outbound.name
+            )
+        }
         RouteOutcome::NoNode => format!(
             "election {:?} has no electable node",
             explanation.outbound.name
@@ -1162,7 +1174,7 @@ fn route_json(explanation: &daer_control::Explanation) -> serde_json::Value {
 fn render_checked_nodes(
     path: &Path,
     nodes: &[daer_control::NodeIdentity],
-    subscriptions: &[daer_outbound::subscription::ResolvedSubscription],
+    subscriptions: &[daer_control::ResolvedSubscription],
     sub_filter: Option<&str>,
 ) {
     let style = table::Style::detect();
@@ -1279,7 +1291,7 @@ struct ValidationReport {
     kernel_tier: preflight::KernelTier,
     warnings: Vec<String>,
     nodes: Vec<daer_control::NodeIdentity>,
-    subscriptions: Vec<daer_outbound::subscription::ResolvedSubscription>,
+    subscriptions: Vec<daer_control::ResolvedSubscription>,
 }
 
 /// Dry-runs the same optimizer and lowering chain the data path uses, and
@@ -1337,7 +1349,7 @@ async fn validate_config(path: &Path) -> anyhow::Result<ValidationReport> {
         kernel_tier,
         warnings,
         nodes,
-        subscriptions: loaded.subscriptions.subscriptions,
+        subscriptions: loaded.subscriptions,
     })
 }
 
@@ -1391,52 +1403,6 @@ fn validate_runtime(config: &Config, warnings: &mut Vec<String>) -> anyhow::Resu
     }
     if !reports.is_empty() {
         warnings.push(format!("dns upstreams: {} usable", reports.len()));
-    }
-
-    // Every node must be either usable or named as unusable: a node that is
-    // silently unselectable makes a group look populated while every flow to it
-    // fails.
-    let mut unusable = Vec::new();
-    for node in &config.node {
-        let label = node.label();
-        match daer_outbound::NodeDialer::from_node(
-            node,
-            daer_outbound::DialerOptions::new(None, std::time::Duration::from_secs(1)),
-        ) {
-            Ok(_) => {}
-            Err(error) => {
-                if node.subscription.is_some() {
-                    warnings.push(format!(
-                        "subscription node {label:?} is not selectable by this build (skipped): {error}"
-                    ));
-                } else {
-                    unusable.push(format!("{label}: {error}"));
-                }
-            }
-        }
-    }
-    if !unusable.is_empty() {
-        anyhow::bail!(
-            "{} node(s) cannot be selected by this build:\n  {}",
-            unusable.len(),
-            unusable.join("\n  ")
-        );
-    }
-
-    for group in &config.group {
-        let matched = config
-            .node
-            .iter()
-            .filter(|node| daer_control::group_mentions_node(group, node))
-            .count();
-        if matched == 0 {
-            warnings.push(format!(
-                "group {:?} selects no node from the {} declared node(s); every flow routed to \
-                 it will fail",
-                group.name,
-                config.node.len()
-            ));
-        }
     }
 
     Ok(())

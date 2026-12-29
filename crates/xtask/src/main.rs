@@ -643,7 +643,7 @@ fn main() {
                 "    cargo xtask ebpf [--tests]     Compile eBPF C datapath (and the test object)"
             );
             println!(
-                "    cargo xtask e2e [kernel|ingress|all]  Build as user and run privileged E2E gates via sudo"
+                "    cargo xtask e2e [kernel|ingress|all|vm]  Privileged gates via sudo or an offline VM"
             );
             println!("    cargo xtask schema [--write]   Print or update daer.schema.json");
             println!(

@@ -45,7 +45,7 @@ use arc_swap::ArcSwap;
 use daer_config::Config;
 use daer_routing::{RoutingError, hash_normalized_program};
 
-use crate::decide::{Router, RouterOptions};
+use crate::decide::{CompiledRouting, Router, RouterOptions};
 
 /// Monotonic identifier of a configuration generation.
 ///
@@ -121,7 +121,32 @@ impl Generation {
         options: &RouterOptions,
     ) -> Result<Self, RoutingError> {
         let started = Instant::now();
-        let router = Router::new(config, id, options)?;
+        let compiled = CompiledRouting::compile(config, options.rule_providers.as_deref())?;
+        Self::build_from_compiled_at(id, config, compiled, options, started)
+    }
+
+    /// Builds a generation from pre-compiled routing rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RoutingError`] when dialers, groups, elections, or policy hashing fail.
+    pub fn build_from_compiled(
+        id: GenerationId,
+        config: &Config,
+        compiled: CompiledRouting,
+        options: &RouterOptions,
+    ) -> Result<Self, RoutingError> {
+        Self::build_from_compiled_at(id, config, compiled, options, Instant::now())
+    }
+
+    fn build_from_compiled_at(
+        id: GenerationId,
+        config: &Config,
+        compiled: CompiledRouting,
+        options: &RouterOptions,
+        started: Instant,
+    ) -> Result<Self, RoutingError> {
+        let router = Router::from_compiled(config, id, compiled, options)?;
         let policy_hash = hash_normalized_program(router.program())?;
         let warnings = router.warnings().to_vec();
         Ok(Self {
@@ -327,19 +352,24 @@ impl Generations {
     /// Returns [`ReloadError`] when the configuration does not compile. There is no
     /// previous generation to fall back to, so the caller has nothing serving.
     pub fn new(config: &Config, options: &RouterOptions) -> Result<Self, ReloadError> {
+        let compiled = CompiledRouting::compile(config, options.rule_providers.as_deref())
+            .map_err(|source| Self::reject_startup(GenerationId(1), source))?;
+        Self::new_from_compiled(config, compiled, options)
+    }
+
+    /// Publishes the first generation (`gen1`) from pre-compiled routing rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReloadError`] when building the first generation fails.
+    pub fn new_from_compiled(
+        config: &Config,
+        compiled: CompiledRouting,
+        options: &RouterOptions,
+    ) -> Result<Self, ReloadError> {
         let first = GenerationId(1);
-        let generation = Generation::build(first, config, options).map_err(|source| {
-            daer_observe::error!(daer_observe::EventCode::GenerationStartupRejected,
-                generation = %first,
-                error = %source,
-                error_code = %daer_observe::diagnostic::codes::GENERATION_INVALID,
-                "configuration rejected; nothing is serving"
-            );
-            ReloadError {
-                source,
-                serving: None,
-            }
-        })?;
+        let generation = Generation::build_from_compiled(first, config, compiled, options)
+            .map_err(|source| Self::reject_startup(first, source))?;
         daer_observe::info!(daer_observe::EventCode::GenerationLoaded,
             generation = %generation.id(),
             rules = generation.rules(),
@@ -355,6 +385,19 @@ impl Generations {
             next_id: AtomicU64::new(2),
             published: AtomicU64::new(1),
         })
+    }
+
+    fn reject_startup(first: GenerationId, source: RoutingError) -> ReloadError {
+        daer_observe::error!(daer_observe::EventCode::GenerationStartupRejected,
+            generation = %first,
+            error = %source,
+            error_code = %daer_observe::diagnostic::codes::GENERATION_INVALID,
+            "configuration rejected; nothing is serving"
+        );
+        ReloadError {
+            source,
+            serving: None,
+        }
     }
 
     /// The generation currently serving.

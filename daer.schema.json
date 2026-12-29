@@ -1293,6 +1293,13 @@
             "null"
           ]
         },
+        "override-destination": {
+          "description": "Whether an uncorroborated sniffed name may replace the flow's destination address when\ndialing a proxy outbound.\n\nFake-IP, unique DNS snooper hits, and sniffed names that disambiguate a DNS snooper\ncandidate set always supply the proxy dial authority. An uncorroborated sniffed name\n(literal IP, DoH, REALITY decoy SNI, TLS ECH outer SNI, custom Host) is used for\nrouting only unless this is explicitly `true`. Only valid with `enabled = true`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "timeout": {
           "description": "The total TCP wait budget. Only valid with `enabled = true`.",
           "type": [
@@ -1304,43 +1311,33 @@
       "additionalProperties": false
     },
     "Subscription": {
-      "description": "`subscription = [\"url\"]` or `[[subscription]] name/url/persist`.",
-      "anyOf": [
-        {
-          "description": "A bare URL, no name.",
+      "description": "A named source of node links.",
+      "type": "object",
+      "properties": {
+        "detour": {
+          "description": "Apply this detour to every node the subscription contributes (ADR-0044).\n\nA subscription link cannot carry a detour (it is another panel's wire format), so the\noperator declares the chain once, next to the subscription. The target may be an inline\nnode or another subscription node.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Namespace for node IDs, sub() filters and persisted snapshots.",
           "type": "string"
         },
-        {
-          "description": "A named subscription.",
-          "type": "object",
-          "properties": {
-            "detour": {
-              "description": "Detour applied to every node this subscription contributes.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "name": {
-              "description": "Name used by `sub()` / `subtag()` filters.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "persist": {
-              "description": "Cache the last successful fetch next to the configuration.",
-              "type": "boolean",
-              "default": false
-            },
-            "url": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "url"
-          ]
+        "persist": {
+          "description": "Cache the last successful fetch next to the configuration.",
+          "type": "boolean",
+          "default": false
+        },
+        "url": {
+          "type": "string"
         }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "url"
       ]
     },
     "Tls": {

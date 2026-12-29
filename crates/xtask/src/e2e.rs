@@ -76,10 +76,11 @@ pub enum Gate {
     Kernel,
     Ingress,
     All,
+    Vm,
     Help,
 }
 
-/// Parses `cargo xtask e2e [kernel|ingress|all]`.
+/// Parses `cargo xtask e2e [kernel|ingress|all|vm]`.
 pub fn parse_args(args: &[String]) -> Result<Gate, String> {
     match args {
         [] => Ok(Gate::All),
@@ -87,6 +88,7 @@ pub fn parse_args(args: &[String]) -> Result<Gate, String> {
             "kernel" => Ok(Gate::Kernel),
             "ingress" => Ok(Gate::Ingress),
             "all" => Ok(Gate::All),
+            "vm" => Ok(Gate::Vm),
             "-h" | "--help" | "help" => Ok(Gate::Help),
             other => Err(format!("unknown e2e gate {other:?}\n\n{}", usage())),
         },
@@ -95,7 +97,7 @@ pub fn parse_args(args: &[String]) -> Result<Gate, String> {
 }
 
 fn usage() -> &'static str {
-    "Usage: cargo xtask e2e [kernel|ingress|all]\n\n\
+    "Usage: cargo xtask e2e [kernel|ingress|all|vm]\n\n\
      Gates:\n\
      \x20 kernel   Verifier, TCX, cgroup v2 pname hooks, and in-kernel datapath cases\n\
      \x20 ingress  Transparent TCP/UDP4/UDP6, private netns lifecycle, DHCP, cli_live, SIGHUP\n\
@@ -126,7 +128,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             )?;
             super::build_ebpf(false);
         }
-        Gate::All | Gate::Help => {
+        Gate::All | Gate::Vm | Gate::Help => {
             println!("==> building daer binary and datapath objects (production + test)");
             run_cargo(
                 root,
@@ -139,6 +141,25 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     println!("==> building daer-tests e2e binary");
     let e2e_bin = build_e2e_binary(root)?;
     println!("    e2e binary: {}", e2e_bin.display());
+
+    if gate == Gate::Vm {
+        let status = Command::new("python3")
+            .current_dir(root)
+            .arg("scripts/e2e_vm.py")
+            .arg(&e2e_bin)
+            .arg(INGRESS_SANDBOX_BOOTSTRAP)
+            .arg("--kernel-tests")
+            .args(KERNEL_TESTS)
+            .arg("--ingress-tests")
+            .args(INGRESS_TESTS)
+            .status()
+            .map_err(|e| format!("failed to start the VM gate: {e}"))?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("VM gate failed ({status})"))
+        };
+    }
 
     // Prime sudo once up front so the user is prompted before test output starts streaming.
     if !is_root() {
@@ -387,6 +408,7 @@ mod tests {
         assert_eq!(parse_args(&["kernel".into()]), Ok(Gate::Kernel));
         assert_eq!(parse_args(&["ingress".into()]), Ok(Gate::Ingress));
         assert_eq!(parse_args(&["all".into()]), Ok(Gate::All));
+        assert_eq!(parse_args(&["vm".into()]), Ok(Gate::Vm));
         assert_eq!(parse_args(&["--help".into()]), Ok(Gate::Help));
         assert!(parse_args(&["bogus".into()]).is_err());
         assert!(parse_args(&["kernel".into(), "ingress".into()]).is_err());

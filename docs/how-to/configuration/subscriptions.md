@@ -15,8 +15,8 @@ url = "https://panel.example.com/api/subscribe?token=..."
 persist = true
 ```
 
-`name` is the tag that `sub(...)` / `subtag(...)` filters match. It is also the cache file
-name. `persist = true` keeps the last successful node list beside the configuration.
+Each table requires `name` and `url`. The `sub(...)` filter matches the name, which
+also determines the cache key. `persist = true` keeps the last successful node list beside the configuration.
 
 ---
 
@@ -24,10 +24,9 @@ name. `persist = true` keeps the last successful node list beside the configurat
 
 The decoder tries these formats, in this order:
 
-1. **Plain text** — one link per line. Blank lines, `#` comments and `//` comments are skipped.
-2. **Base64** — the whole body is one base64 blob; standard and URL-safe alphabets, with or
-   without padding.
-3. **SIP008** — a JSON document (`{"version":1,"servers":[…]}`) of Shadowsocks servers.
+1. **SIP008** holds Shadowsocks servers in a JSON object with a `servers` array.
+2. **Plain text** contains one link per line. Blank lines and comments starting with `#` or `//` are skipped.
+3. **Base64** wraps the text list using the standard or URL-safe alphabet, with or without padding.
 
 A line that looks like a link but cannot be parsed is reported and skipped. It is never
 silently treated as a usable node. A body that matches none of the formats fails with the
@@ -74,17 +73,21 @@ Example:
 /etc/daer/persist.d/panel.sub
 ```
 
-Properties:
+Each private JSON snapshot contains the original ordered link list, panel metadata and
+the successful fetch time in Unix seconds. Rejected link slots preserve name suffixes.
+The loader rechecks every link on replay and reports the cache source and fetch time.
+Snapshots require the wire format, decode rejection count and fetch time.
+Refresh online once to replace older line caches or incomplete JSON snapshots.
 
-- one raw link per line;
-- written atomically (temporary file, then rename);
-- overwritten only when a fetch produced at least one node;
-- keyed by tag, not by URL, so the token never appears in a file name;
-- read when the fetch fails.
+A failed fetch, undecodable response or list with zero supported nodes triggers cache
+replay. If replay cannot supply a supported node, loading fails. A partial response
+can replace a cache only after detours, routed candidate pools and providers validate.
+An empty routed pool fails the load and leaves the previous cache untouched. Fix the
+filter or the upstream list before reloading. A cache write failure produces a warning.
 
-If a fetch fails and no cache exists, that subscription contributes zero nodes and the load
-fails. A stale cache is better than an empty proxy, but a configuration that silently starts
-with no outbound is worse than a clear failure.
+The cache key uses the subscription name. Characters that previously collided, including
+Unicode names mapped to underscores, now use percent encoding. Refresh online once if
+your key changed. Use distinct names for distinct providers.
 
 `persist.d/` contains credentials. Treat it like the configuration, not like disposable cache.
 
@@ -116,7 +119,14 @@ panel without restarting, run:
 daer check -c /etc/daer/config.toml --nodes
 ```
 
-The check performs the same fetch and reports the node count and any rejected lines.
+The check performs the same fetch and reports supported and rejected counts.
+It can refresh the cache. Use `daer probe election <name>` to test live connectivity.
+
+A link with `udp=0`, `udp=false` or `udp=no` disables datagrams. `1`, `true` and `yes`
+leave the transport policy in force. Invalid or duplicate UDP options reject the link.
+A request for TCP Fast Open (`tfo=1`) or a fingerprint outside the supported TLS layer
+produces a warning. Other vendor extensions can be ignored. See
+[Group filters](groups-and-elections.md#1-group-filters) for capability selection.
 
 ---
 

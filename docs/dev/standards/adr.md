@@ -1,20 +1,8 @@
-# Architectural Decision Records (ADR) Standards
+# Architecture decision records
 
-This document establishes the qualification criteria, lifecycle management, and authoring standards for Architectural Decision Records in a software repository.
+## 1. Scope
 
----
-
-## 1. The 3-Question Test for ADR Qualification
-
-Not every design decision requires an ADR. To prevent document fatigue while capturing load-bearing architecture, a decision must pass the **3-Question Test**:
-
-1. **High Reversal Cost**: Would reverting this decision in six months require rewriting substantial code or breaking cross-crate APIs?
-2. **Structural Boundary or Invariant**: Does this decision set a boundary between subsystems (for example kernel vs userspace, or core vs plugin), or establish a System Invariant?
-3. **Negative Knowledge**: Does the decision document discarded alternatives, verifier failure modes, or architectural traps that future maintainers must not re-attempt?
-
-If the answer to all three is yes, an ADR is mandatory.
-
----
+Apply the [project decision criteria](../../governance.md#decisions). This standard defines the local record format and lifecycle.
 
 ## 2. In-Place Lifecycle
 

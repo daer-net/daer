@@ -47,28 +47,6 @@ pub mod mirror {
     use schemars::JsonSchema;
     use serde::Serialize;
 
-    /// `subscription = ["url"]` or `[[subscription]] name/url/persist`.
-    #[derive(Debug, Serialize, JsonSchema)]
-    #[serde(untagged)]
-    #[schemars(untagged)]
-    pub enum Subscription {
-        /// A bare URL, no name.
-        Url(String),
-        /// A named subscription.
-        Table {
-            /// Name used by `sub()` / `subtag()` filters.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            name: Option<String>,
-            url: String,
-            /// Cache the last successful fetch next to the configuration.
-            #[serde(default)]
-            persist: bool,
-            /// Detour applied to every node this subscription contributes.
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            detour: Option<String>,
-        },
-    }
-
     /// `wan-interface = "auto"` or `["eth0", "wg0"]`.
     ///
     /// The model derives this shape by hand so it can reject `["auto"]` with an error that
@@ -132,7 +110,6 @@ pub mod mirror {
 /// from the schema.
 #[derive(Serialize)]
 struct _SchemaUsesEveryMirror {
-    subscription: mirror::Subscription,
     node: mirror::Node,
     filter: mirror::Filter,
     method: mirror::HttpMethod,
@@ -220,6 +197,12 @@ mod tests {
                 .to_string()
                 .contains("string"),
             "timeout must be a duration string: {sniff:#}"
+        );
+        assert!(
+            sniff["properties"]["override-destination"]
+                .to_string()
+                .contains("boolean"),
+            "override-destination must be a boolean: {sniff:#}"
         );
     }
 

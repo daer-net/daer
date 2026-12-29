@@ -960,3 +960,227 @@ action = "direct"
     assert!(matches!(decide(8081).await, Ok(DatagramAction::Drop)));
     assert!(matches!(decide(8082).await, Ok(DatagramAction::Session(_))));
 }
+
+#[tokio::test]
+async fn datagram_proxy_authority_honors_domain_provenance_and_override_policy() {
+    let config_for = |override_line: &str| {
+        daer_config::toml_config::load_str(&format!(
+            r#"
+schema = 6
+
+[dns]
+bind = "127.0.0.1"
+upstream = ["cn:udp://223.5.5.5:53"]
+
+[dns.fake-ip]
+enabled = true
+inet = "198.18.0.0/15"
+
+[dns.request]
+default = "cn"
+
+[dns.response]
+default = "accept"
+
+[[node]]
+name = "socks"
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+
+[[election]]
+name = "proxy"
+type = "manual"
+node = "socks"
+
+[routing.sniff]
+enabled = true
+timeout = "30ms"
+{override_line}
+
+[routing]
+default = "block"
+
+[[routing.rule]]
+name = "matched-domain"
+match = "domain(apple.com, node1.example, decoy.example, fake.example, unique.example)"
+action = "proxy"
+"#
+        ))
+        .expect("parses")
+    };
+
+    let default_cfg = config_for("");
+    let fake_ip = Arc::new(
+        daer_dns::FakeIpPool::from_config(&default_cfg.dns.fake_ip).expect("fake-ip pool"),
+    );
+    let snooper = Arc::new(daer_dns::DnsSnooper::default());
+    let options = RouterOptions::default()
+        .with_fake_ip(Some(Arc::clone(&fake_ip)))
+        .with_dns_snooper(Some(Arc::clone(&snooper)));
+    let router = Router::new(&default_cfg, GenerationId::new(1), &options).expect("router");
+
+    let source: SocketAddr = "192.0.2.10:55555".parse().unwrap();
+    let facts = |destination: SocketAddr| FlowFacts {
+        flow_id: daer_observe::FlowId::new(7),
+        source,
+        destination,
+    };
+    let extract_target = |res: Result<DatagramAction, DatagramFailure>| match res {
+        Ok(DatagramAction::Session(leg)) => leg.target,
+        other => panic!("expected DatagramAction::Session, got {other:?}"),
+    };
+
+    // 1. Fake-IP -> proxy dials the unwrapped domain (synthetic IP is never dialed).
+    let synthetic = SocketAddr::new(std::net::IpAddr::V4(fake_ip.allocate("fake.example")), 443);
+    assert_eq!(
+        extract_target(
+            router
+                .open_datagram_with_payload(facts(synthetic), b"opaque")
+                .await
+        ),
+        "fake.example:443"
+    );
+
+    // 2. Unique DNS snooper -> proxy dials the resolved domain.
+    let unique_ip: SocketAddr = "198.51.100.11:443".parse().unwrap();
+    snooper.record(source.ip(), unique_ip.ip(), "unique.example", 60);
+    assert_eq!(
+        extract_target(
+            router
+                .open_datagram_with_payload(facts(unique_ip), b"opaque")
+                .await
+        ),
+        "unique.example:443"
+    );
+
+    // 3. Ambiguous DNS snooper + sniffed name IN candidate set -> DNS-corroborated, dials domain.
+    let shared_ip: SocketAddr = "198.51.100.22:443".parse().unwrap();
+    snooper.record(source.ip(), shared_ip.ip(), "node1.example", 60);
+    snooper.record(source.ip(), shared_ip.ip(), "node2.example", 60);
+    assert_eq!(
+        extract_target(
+            router
+                .open_datagram_with_payload(
+                    facts(shared_ip),
+                    b"GET / HTTP/1.1\r\nHost: node1.example\r\n\r\n",
+                )
+                .await
+        ),
+        "node1.example:443"
+    );
+
+    // 4. Ambiguous DNS snooper + decoy SNI NOT in candidate set -> keeps literal IP.
+    assert_eq!(
+        extract_target(
+            router
+                .open_datagram_with_payload(
+                    facts(shared_ip),
+                    b"GET / HTTP/1.1\r\nHost: decoy.example\r\n\r\n",
+                )
+                .await
+        ),
+        "198.51.100.22:443"
+    );
+
+    // 5. Literal IP + uncorroborated sniff -> routes by domain, dials literal IP by default.
+    let literal_ip: SocketAddr = "45.76.47.177:443".parse().unwrap();
+    assert_eq!(
+        extract_target(
+            router
+                .open_datagram_with_payload(
+                    facts(literal_ip),
+                    b"GET / HTTP/1.1\r\nHost: apple.com\r\n\r\n",
+                )
+                .await
+        ),
+        "45.76.47.177:443"
+    );
+
+    // 6. Negative control: explicit `override-destination = true` restores uncorroborated rewrite.
+    let override_cfg = config_for("override-destination = true");
+    let override_router =
+        Router::new(&override_cfg, GenerationId::new(2), &options).expect("override router");
+    assert_eq!(
+        extract_target(
+            override_router
+                .open_datagram_with_payload(
+                    facts(literal_ip),
+                    b"GET / HTTP/1.1\r\nHost: apple.com\r\n\r\n",
+                )
+                .await
+        ),
+        "apple.com:443"
+    );
+}
+
+#[test]
+fn explain_flow_distinguishes_pending_url_probe_from_dead_pool() {
+    let router = router(
+        r#"
+[[node]]
+name = "a"
+type = "socks5"
+server = "127.0.0.1"
+port = 1080
+
+[[node]]
+name = "b"
+type = "socks5"
+server = "127.0.0.1"
+port = 1081
+
+[[group]]
+name = "pool"
+filters = []
+
+[[election]]
+name = "proxy"
+group = "pool"
+type = "min"
+mode = "url"
+url = "https://cp.cloudflare.com/generate_204"
+
+[routing]
+default = "proxy"
+"#,
+    );
+    let (source, destination) = flow(443);
+    let explain = || router.explain_flow(source, destination, None, FlowProtocol::Tcp);
+
+    // 1. Cold start: 2 candidates exist, neither probed yet -> PendingProbe (not NoNode).
+    let initial = explain();
+    assert_eq!(initial.outcome, RouteOutcome::PendingProbe);
+    assert_eq!(initial.election_candidates, Some(2));
+    assert!(!initial.outbound_is_actionable());
+
+    let elections = router.elections_for_probes();
+    assert_eq!(elections.len(), 1);
+    let (election, rows) = &elections[0];
+    assert_eq!(rows.len(), 2);
+
+    // 2. One candidate fails while the other is still unprobed -> still PendingProbe.
+    router
+        .record(election, rows[0].dialer, false, None)
+        .unwrap();
+    assert_eq!(explain().outcome, RouteOutcome::PendingProbe);
+
+    // 3. Negative control: every candidate probed dead -> transitions to NoNode.
+    router
+        .record(election, rows[1].dialer, false, None)
+        .unwrap();
+    assert_eq!(explain().outcome, RouteOutcome::NoNode);
+
+    // 4. One candidate passes -> transitions immediately to Forward.
+    router
+        .record(
+            election,
+            rows[1].dialer,
+            true,
+            Some(daer_config::TimeSpan::from_millis(25)),
+        )
+        .unwrap();
+    let live = explain();
+    assert_eq!(live.outcome, RouteOutcome::Forward);
+    assert_eq!(live.selected.as_ref().map(|n| n.node.as_str()), Some("b"));
+}

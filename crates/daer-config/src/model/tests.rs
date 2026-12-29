@@ -164,16 +164,19 @@ fn durations_require_units() {
 }
 
 #[test]
-fn subscriptions_accept_both_shapes_and_nodes_require_structured_tables() {
-    let plain = config("subscription = [\"https://a/sub\"]\n");
-    assert_eq!(plain.subscription[0].name, None);
-    assert!(!plain.subscription[0].persist);
+fn subscriptions_require_named_tables_and_nodes_require_structured_tables() {
+    for retired in [
+        r#"subscription = ["https://a/sub"]"#,
+        "[[subscription]]\nurl = \"https://a/sub\"",
+    ] {
+        assert!(toml::from_str::<Config>(retired).is_err());
+    }
 
     let tables = config(
         "[[subscription]]\nname = \"b\"\nurl = \"https://b/sub\"\npersist = true\n\
              [[node]]\nname = \"n1\"\ntype = \"socks5\"\nserver = \"127.0.0.1\"\nport = 1080\n",
     );
-    assert_eq!(tables.subscription[0].name.as_deref(), Some("b"));
+    assert_eq!(tables.subscription[0].name, "b");
     assert!(tables.subscription[0].persist);
     assert_eq!(tables.node[0].name.as_deref(), Some("n1"));
 
@@ -210,11 +213,11 @@ fn subscriptions_accept_both_shapes_and_nodes_require_structured_tables() {
 
 #[test]
 fn structured_node_from_link_converts_real_world_links() {
-    // Real-world VLESS REALITY link from user's subscription (note: omits fp=, should default to chrome).
+    // REALITY accepts a link without a TLS preset.
     let vless_link = "vless://df4af3d0-030e-4062-baa6-eb9dd45298ef@fkus1keria.itknowledgeblog.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=portal.citygrainla.com&pbk=9IKqS8KEelO5cwsRvHXcz2-15-npnsx6k38qcf-GS0E&sid=672f&type=tcp&udp=1&tfo=1#US%20VIP%2001";
-    let structured = StructuredNode::from_link(vless_link).expect("converts vless link");
+    let structured = NodeEndpoint::from_link(vless_link).expect("converts vless link");
     match structured {
-        StructuredNode::Vless(vless) => {
+        NodeEndpoint::Vless(vless) => {
             assert_eq!(vless.name.as_deref(), Some("US VIP 01"));
             assert_eq!(vless.server, "fkus1keria.itknowledgeblog.com");
             assert_eq!(vless.port, 443);
@@ -242,9 +245,9 @@ fn structured_node_from_link_converts_real_world_links() {
     // Real-world Shadowsocks link with base64 userinfo
     let ss_link =
         "ss://YWVzLTEyOC1nY206bm9uZQ==@127.0.0.1:1080?udp=0#Website%3A%20user.totorofree.com";
-    let structured = StructuredNode::from_link(ss_link).expect("converts ss link");
+    let structured = NodeEndpoint::from_link(ss_link).expect("converts ss link");
     match structured {
-        StructuredNode::Shadowsocks(ss) => {
+        NodeEndpoint::Shadowsocks(ss) => {
             assert_eq!(ss.name.as_deref(), Some("Website: user.totorofree.com"));
             assert_eq!(ss.server, "127.0.0.1");
             assert_eq!(ss.port, 1080);
@@ -259,17 +262,17 @@ fn structured_node_from_link_converts_real_world_links() {
 
     // SOCKS5 and Trojan
     let socks_link = "socks5://user:pass@127.0.0.1:1080#my-socks";
-    let structured = StructuredNode::from_link(socks_link).expect("converts socks link");
+    let structured = NodeEndpoint::from_link(socks_link).expect("converts socks link");
     assert_eq!(structured.name(), Some("my-socks"));
 
     let trojan_link = "trojan://password@node.example.com:443?sni=sni.example.com#my-trojan";
-    let structured = StructuredNode::from_link(trojan_link).expect("converts trojan link");
+    let structured = NodeEndpoint::from_link(trojan_link).expect("converts trojan link");
     assert_eq!(structured.name(), Some("my-trojan"));
 
     let anytls_link = "anytls://secret-pass@anytls.example.com:443?sni=sni.example.com&allowInsecure=1&idle_sessions=3#my-anytls";
-    let structured = StructuredNode::from_link(anytls_link).expect("converts anytls link");
+    let structured = NodeEndpoint::from_link(anytls_link).expect("converts anytls link");
     match structured {
-        StructuredNode::AnyTls(anytls) => {
+        NodeEndpoint::AnyTls(anytls) => {
             assert_eq!(anytls.name.as_deref(), Some("my-anytls"));
             assert_eq!(anytls.server, "anytls.example.com");
             assert_eq!(anytls.port, 443);
@@ -282,9 +285,9 @@ fn structured_node_from_link_converts_real_world_links() {
     }
 
     let hy2_link = "hysteria2://secret-hy2@hy2.example.com:443?sni=sni.example.com&insecure=1&upmbps=50&downmbps=100&obfs=salamander&obfs-password=cry_me_a_r1ver#my-hy2";
-    let structured = StructuredNode::from_link(hy2_link).expect("converts hysteria2 link");
+    let structured = NodeEndpoint::from_link(hy2_link).expect("converts hysteria2 link");
     match structured {
-        StructuredNode::Hysteria2(hy2) => {
+        NodeEndpoint::Hysteria2(hy2) => {
             assert_eq!(hy2.name.as_deref(), Some("my-hy2"));
             assert_eq!(hy2.server, "hy2.example.com");
             assert_eq!(hy2.ports.ranges, vec![(443, 443)]);
@@ -307,8 +310,8 @@ fn structured_node_from_link_converts_real_world_links() {
 
     let hy2_mport =
         "hysteria2://secret-hy2@hy2.example.com:443?sni=sni.example.com&mport=35000-39000#hop";
-    match StructuredNode::from_link(hy2_mport).expect("converts hysteria2 mport link") {
-        StructuredNode::Hysteria2(hy2) => {
+    match NodeEndpoint::from_link(hy2_mport).expect("converts hysteria2 mport link") {
+        NodeEndpoint::Hysteria2(hy2) => {
             assert_eq!(hy2.ports.ranges, vec![(35000, 39000)]);
         }
         other => panic!("unexpected variant: {other:?}"),
@@ -319,7 +322,7 @@ fn structured_node_from_link_converts_real_world_links() {
 fn filters_accept_a_string_or_a_table() {
     let parsed = config(
         "[[group]]\nname = \"g\"\n\
-             filters = [\"subtag(a) && !name(keyword: 'x')\", { match = \"name(n1)\", annotate = { mark = \"1\" } }]\n",
+             filters = [\"sub(a) && !name(keyword: 'x')\", { match = \"name(n1)\", annotate = { mark = \"1\" } }]\n",
     );
     assert_eq!(parsed.group[0].filters.len(), 2);
     assert_eq!(parsed.group[0].filters[0].functions.len(), 2);
@@ -500,7 +503,6 @@ fn a_converted_node_reloads_as_the_configuration_it_came_from() {
             NodeEndpoint::Hysteria2(n) => n.name = None,
             NodeEndpoint::Vless(n) => n.name = None,
             NodeEndpoint::Vmess(n) => n.name = None,
-            NodeEndpoint::Unsupported { .. } => {}
         }
         assert_eq!(parsed.node[0].endpoint, expected, "\n{rendered}");
     }
@@ -565,7 +567,7 @@ fn structured_node_negative_controls() {
     // A chain is not "a link with an arrow": it is a routing topology this build does not
     // implement, and truncating it to the first hop would silently proxy somewhere the
     // operator did not write.
-    let err = StructuredNode::from_link("socks5://127.0.0.1:1080 -> socks5://127.0.0.1:1081")
+    let err = NodeEndpoint::from_link("socks5://127.0.0.1:1080 -> socks5://127.0.0.1:1081")
         .expect_err("chained link must fail");
     assert!(err.contains("chained links"), "{err}");
 

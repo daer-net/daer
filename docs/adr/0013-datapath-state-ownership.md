@@ -114,17 +114,13 @@ forwarded nothing (or the wrong thing).
 
 ## Consequences
 
-- `daer run` has one ordering constraint it did not have: the observer exists only after the
-  datapath is attached, so the serving generation is **rebuilt** with it (a second compile,
-  through the same `Generations::reload` the `SIGHUP` path uses). A rebuild failure is a
-  warning, not a refusal: address-and-domain matching is correct but degraded, and refusing to
-  serve would be worse than serving without `mac(...)`.
-
-  **Observable consequence**: a datapath run starts on `gen2`, not `gen1`, because the first
-  compile is the address-only generation and the rebuild replaces it. The log says so
-  (`generation rebuilt with the datapath's flow facts`), and `daer route` builds its own
-  generation anyway, so no diagnostic depends on the number. With `--no-datapath` the daemon
-  stays on `gen1`, which is what a reader comparing two logs should expect.
+- `daer run` originally had an ordering constraint: the observer existed only after the
+  datapath was attached, so the serving generation was rebuilt as `gen2` via
+  `Generations::reload`.
+  > Amended by [ADR-0066](0066-fast-transparent-shutdown.md): `daer run` now compiles the
+  > routing policy once (`CompiledRouting`), binds listeners (`BoundListeners`), attaches the
+  > datapath, and constructs `gen1` directly with `KernelObserver` already wired. Both
+  > datapath and `--no-datapath` runs start on `gen1`.
 - The datapath's box-global state is process-global. Two `daer` instances on one box would
   fight over the same rule and table; that was already true of the veth pair, and the answer is
   the same — one instance per network namespace.

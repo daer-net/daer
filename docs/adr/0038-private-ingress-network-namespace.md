@@ -81,8 +81,9 @@ context the packet has already lost.
    replies are deliberately marked so the host does not recapture them; in the namespace they
    must leave through the peer, not return to `lo`. The rule is
    `ip [-4|-6] rule add iif daer0peer table 2023`, with
-   `ip [-4|-6] route add local default dev lo table 2023`. Interface and route are installed
-   and removed by [`RouteTable`](../../crates/daer-control/src/datapath.rs).
+   `ip [-4|-6] route replace local default dev lo table 2023`. Both are installed as part of
+   [`PreparedIngress`](../../crates/daer-control/src/netns.rs) and reclaimed atomically by
+   the kernel when `daer0ns` is destroyed ([ADR-0066](0066-fast-transparent-shutdown.md)).
 
 4. **The reply path is explicit, not an accident of the host's routing table.**
    The peer gets `169.254.0.11/32`, a link route to `169.254.0.1`, a default route through
@@ -99,7 +100,7 @@ context the packet has already lost.
    new pair, as a one-way migration.
    > Superseded by [ADR-0042](0042-tcx-only-linux-6-6.md): current builds do not adopt or
    > repair pre-TCX state. Remove a stale host qdisc/filter or table-2023 entry explicitly;
-   > see [Test Environment Requirements](../dev/test-environment.md). The function no longer
+   > see [Test Environment Requirements](../dev/guides/test-environment.md). The function no longer
    > exists in the tree.
 
 6. **The privilege and lifecycle are explicit.**
@@ -159,7 +160,7 @@ without `ExecStopPost`.
   not the ingress topology. A process restart creates a fresh namespace and pair, so stale
   per-interface sysctls and routes cannot survive a crash.
 - The incident record and the eight-point convergence checklist are in
-  [`docs/dev/incidents/0001-transparent-ingress.md`](../dev/incidents/0001-transparent-ingress.md). It
+  [`docs/dev/postmortems/0001-transparent-ingress.md`](../dev/postmortems/0001-transparent-ingress.md). It
   records the other failure classes found while proving this fix — reply-socket readiness,
   accept-loop starvation, and unmarked health probes — so the next change to this area checks
   the composition, not only the namespace.
@@ -169,7 +170,7 @@ without `ExecStopPost`.
 | Claim | Falsifier |
 | --- | --- |
 | The listener is bound inside the namespace | `IngressNamespace::with` runs the bind on a thread that has entered the private `/run/netns/daer0ns`; a host-side bind would leave the fd in the host namespace and reproduce `NO_SOCKET` in the privileged end-to-end check. |
-| The policy is keyed by ingress, not mark | `datapath::tests::the_policy_rule_is_keyed_by_ingress_not_by_mark` asserts the rule contains `iif daer0peer` and no `fwmark`; a mark-keyed rule sends marked listener replies back to `lo`. |
+| The policy is keyed by ingress, not mark | `netns::tests::ingress_policy_rules_are_keyed_by_iif_not_fwmark` asserts both IPv4 and IPv6 ingress batches contain `iif daer0peer` and no `fwmark`; a mark-keyed rule sends marked listener replies back to `lo`. |
 | The peer has a reply path | `IngressNamespace::configure_peer` requires address, link route, default route, and permanent neighbor; `ip -n daer0ns route` shows it. A missing route makes the listener's SYN-ACK disappear with no error in userspace. |
 | The namespace mount is private | `netns_lifecycle` starts a host-mount-namespace child before `prepare` and asserts `/proc/<child>/root/run/netns/daer0ns` does not exist while the ingress is alive. |
 | A clean shutdown removes both ends | `IngressNamespace`'s drop deletes the namespace; deleting the peer removes the veth pair. `ip link show daer0` on the host and the private `/run/netns/daer0ns` must both be empty afterward. |
@@ -182,7 +183,7 @@ teardown. It does **not** prove `bpf_sk_assign` delivery, which needs the loaded
 real node.
 
 The end-to-end falsifier remains the deployment run in
-[`docs/dev/build-and-run.md`](../dev/build-and-run.md): a redirected connection must complete a
+[`docs/dev/guides/build-and-run.md`](../dev/guides/build-and-run.md): a redirected connection must complete a
 TLS/HTTP exchange through a real node with `accepted > 0`, and the same check with the
 namespace step skipped must fail at `NO_SOCKET`. That negative control is what distinguishes
 this fix from a listener-option change that merely moves the failure.

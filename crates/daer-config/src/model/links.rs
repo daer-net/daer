@@ -300,17 +300,6 @@ pub(super) fn json_escape(text: &str) -> String {
     out
 }
 
-/// A display-only name for a link this build cannot parse.
-///
-/// `scheme://user:secret@host:443#name` is a link, and the part before `@` is a credential.
-/// A node's `default_name` is printed by `daer probe`, `daer check --nodes` and the daemon's
-/// own logs, so returning the raw link writes a secret wherever a node name goes. Only the
-/// scheme is kept: it is what tells an operator *why* the node was skipped, and it is the
-/// one part of the link that cannot be a credential.
-pub(super) fn redact_link(scheme: &str, _link: &str) -> String {
-    format!("{scheme}://<redacted>")
-}
-
 use daer_primitives::encoding::percent_decode;
 
 fn decode_base64(text: &str) -> Result<String, String> {
@@ -372,7 +361,38 @@ fn split_host_ports(authority: &str) -> Result<(String, String), String> {
     Ok((host.to_owned(), ports.to_owned()))
 }
 
-/// Whether a query value means "on": `1`, `true`, `yes`.
+impl LinkOptions {
+    /// A URI may restrict UDP but cannot grant a transport new capabilities.
+    pub fn parse(link: &str) -> Result<Self, String> {
+        let mut options = Self::default();
+        let Some((_, query)) = link.split('#').next().unwrap_or_default().split_once('?') else {
+            return Ok(options);
+        };
+        let mut seen_udp = false;
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            match percent_decode(key).to_ascii_lowercase().as_str() {
+                "udp" => {
+                    if seen_udp {
+                        return Err("duplicate udp option".into());
+                    }
+                    seen_udp = true;
+                    options.disable_udp = match percent_decode(value).to_ascii_lowercase().as_str()
+                    {
+                        "0" | "false" | "no" => true,
+                        "1" | "true" | "yes" => false,
+                        _ => return Err("invalid udp option".into()),
+                    };
+                }
+                "fp" => options.request_fingerprint = !value.is_empty(),
+                "tfo" => options.request_tfo |= truthy(&percent_decode(value)),
+                _ => {}
+            }
+        }
+        Ok(options)
+    }
+}
+
 fn truthy(value: &str) -> bool {
     value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
 }
@@ -773,31 +793,9 @@ fn parse_json_object(json: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(fields)
 }
 
-impl StructuredNode {
-    /// Parses an outbound URI link (`vless://`, `ss://`, `trojan://`, `socks5://`, `http://`,
-    /// `direct://`) into a structured node representation.
+impl NodeEndpoint {
+    /// Parse a supported URI scheme. Transport construction checks its parameters.
     pub fn from_link(link: &str) -> Result<Self, String> {
-        let endpoint = Self::from_link_unchecked(link)?;
-        // Deliberately **not** validated here.
-        //
-        // Parsing a link and supporting it are different questions, and subscription
-        // handling depends on the difference: an airport's `vless://…?security=tls` or
-        // `tuic://` link is well formed and unsupported, and it has to enter the pool so the
-        // generation builder can report it by name. Validating here made such a link vanish
-        // during resolution instead — a pool that looks populated while a node was silently
-        // dropped, which is the failure mode
-        // `a_subscription_with_no_usable_node_is_not_a_silent_empty_group` exists to prevent.
-        //
-        // The conversion path, where emitting an unusable node *is* a defect, validates in
-        // [`to_toml_node`](Self::to_toml_node).
-        Ok(endpoint)
-    }
-
-    /// Splits a link into a node **without** checking that the result is usable.
-    ///
-    /// Only [`from_link`](Self::from_link) should call this: an unchecked node may declare a
-    /// cipher that is not implemented, an empty server, or a `vless` node with no REALITY.
-    fn from_link_unchecked(link: &str) -> Result<Self, String> {
         let link = link.trim();
         if link.is_empty() || link == "direct" || link.starts_with("direct://") {
             return Err(
@@ -807,13 +805,17 @@ impl StructuredNode {
             );
         }
 
-        if link.contains("->") {
-            return Err("chained links ('a -> b') are not implemented".to_owned());
-        }
-
         let Some((scheme, rest)) = link.split_once("://") else {
-            return Err(format!("{link:?} has no '://' scheme separator"));
+            return Err("node link has no scheme".into());
         };
+        if rest
+            .split_once("->")
+            .is_some_and(|(_, tail)| tail.contains("://"))
+        {
+            return Err(format!(
+                "chained links starting with {scheme} are unsupported, use detour"
+            ));
+        }
 
         // Split off #fragment as name
         let (before_fragment, name) = match rest.split_once('#') {
@@ -1139,10 +1141,7 @@ impl StructuredNode {
                 parse_vless_layers(name, user_part, server, port, query).map(Self::Vless)
             }
             "vmess" => parse_vmess_link(name, before_fragment, link).map(Self::Vmess),
-            other => Ok(Self::Unsupported {
-                scheme: other.to_owned(),
-                link: link.to_owned(),
-            }),
+            other => Err(format!("unsupported protocol {other:?}")),
         }
     }
 }
@@ -1184,6 +1183,7 @@ impl<'de> Deserialize<'de> for Node {
                     endpoint: helper.endpoint,
                     detour: helper.detour,
                     subscription: None,
+                    link_options: LinkOptions::default(),
                 })
             }
             other => Err(D::Error::custom(format!(

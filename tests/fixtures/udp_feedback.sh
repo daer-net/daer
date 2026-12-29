@@ -74,10 +74,10 @@ for mode in off on; do
     trap 'cat /run/daemon.log' EXIT
     for attempt in $(seq 1 100); do
         kill -0 "$pid"
-        if grep -q daemon.datapath_rebuilt /run/daemon.log; then break; fi
+        if grep -q daemon.ready /run/daemon.log; then break; fi
         sleep 0.1
     done
-    grep -q daemon.datapath_rebuilt /run/daemon.log
+    grep -q daemon.ready /run/daemon.log
     for side in host client; do
         set --
         if [ "$side" = client ]; then set -- ip netns exec client; fi

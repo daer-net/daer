@@ -8,7 +8,6 @@ use serde::Serialize;
 pub enum Protocol {
     Direct,
     Http,
-    Https,
     Socks5,
     /// Shadowsocks AEAD (SIP004). Stream ciphers are not represented: see
     /// [`crate::shadowsocks::crypto::Cipher`] for why.
@@ -25,32 +24,13 @@ pub enum Protocol {
     Vless,
     /// VMess AEAD (ADR-0030).
     Vmess,
-    /// Any other link scheme; kept verbatim until the protocol layer claims it.
-    Other(String),
 }
 
 impl Protocol {
-    pub fn from_scheme(scheme: &str) -> Self {
-        match scheme.to_ascii_lowercase().as_str() {
-            "direct" => Self::Direct,
-            "http" => Self::Http,
-            "https" => Self::Https,
-            "socks5" | "socks" => Self::Socks5,
-            "ss" | "shadowsocks" => Self::ShadowSocks,
-            "trojan" | "trojan-go" => Self::Trojan,
-            "anytls" => Self::AnyTls,
-            "hysteria2" | "hy2" => Self::Hysteria2,
-            "vless" => Self::Vless,
-            "vmess" => Self::Vmess,
-            other => Self::Other(other.to_owned()),
-        }
-    }
-
     pub fn as_str(&self) -> &str {
         match self {
             Self::Direct => "direct",
             Self::Http => "http",
-            Self::Https => "https",
             Self::Socks5 => "socks5",
             Self::ShadowSocks => "ss",
             Self::Trojan => "trojan",
@@ -58,7 +38,6 @@ impl Protocol {
             Self::Hysteria2 => "hysteria2",
             Self::Vless => "vless",
             Self::Vmess => "vmess",
-            Self::Other(other) => other,
         }
     }
 }
@@ -79,9 +58,12 @@ impl From<daer_proxy_protocols::ProxyProtocol> for Protocol {
 /// What a dialer is, independent of how it connects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Property {
+    /// Original provider label before canonical ID normalization.
+    pub remark: String,
     pub name: String,
     /// `host:port` of the proxy server; empty for the direct dialer.
     pub address: String,
+    pub server: String,
     pub protocol: Protocol,
     pub udp: bool,
     pub subscription_name: String,
@@ -123,18 +105,6 @@ pub enum Security {
         /// The site being impersonated.
         server_name: String,
     },
-    /// A scheme this build does not implement.
-    ///
-    /// Deliberately **not** reported as [`Self::Plaintext`]. `vmess://` and
-    /// `vless://` protect the session with their own cryptography; calling them
-    /// plaintext would be a false alarm in a security report, and an operator who
-    /// learns to ignore that alarm is worse off than one who never saw it. Whether
-    /// an unimplemented protocol is safe to send is a question this build cannot
-    /// answer, so it says so.
-    Unimplemented {
-        /// The scheme as written.
-        scheme: String,
-    },
 }
 
 impl Security {
@@ -169,17 +139,10 @@ impl Security {
             Self::Reality { server_name } => {
                 format!("reality impersonating {server_name}")
             }
-            Self::Unimplemented { scheme } => {
-                format!("{scheme} (not implemented by this build)")
-            }
         }
     }
 
     /// True when this build can vouch that the session is protected.
-    ///
-    /// An unimplemented scheme is `false` because "unknown" is not "safe": an
-    /// operator asking "is anything going out in the clear?" must get a report that
-    /// lists every node this build cannot vouch for.
     #[must_use]
     pub const fn is_confidential(&self) -> bool {
         matches!(
@@ -187,38 +150,25 @@ impl Security {
             Self::Tls { .. } | Self::Cipher { .. } | Self::Reality { .. }
         )
     }
-
-    /// True when the node's protection is unknown rather than absent.
-    #[must_use]
-    pub const fn is_unimplemented(&self) -> bool {
-        matches!(self, Self::Unimplemented { .. })
-    }
 }
 
 impl Property {
     /// Builds properties directly from a typed configuration [`daer_config::Node`].
     pub fn from_node(node: &daer_config::Node) -> Self {
         let name = node.name.clone().unwrap_or_else(|| node.default_name());
-        let (protocol, address, udp, security) = match &node.endpoint {
-            daer_config::NodeEndpoint::Socks5(n) => (
+        let (protocol, udp, security) = match &node.endpoint {
+            daer_config::NodeEndpoint::Socks5(_) => (
                 Protocol::Socks5,
-                format!("{}:{}", n.server, n.port),
                 // A SOCKS5 UDP associate is a direct session with the proxy server. If the
                 // server is reached through a detour, the associate would take the local UDP
                 // path and bypass the chain; the node is TCP-only (ADR-0044).
                 node.detour.is_none(),
                 Security::Plaintext,
             ),
-            daer_config::NodeEndpoint::Http(n) => (
-                Protocol::Http,
-                format!("{}:{}", n.server, n.port),
-                false,
-                Security::Plaintext,
-            ),
+            daer_config::NodeEndpoint::Http(_) => (Protocol::Http, false, Security::Plaintext),
             daer_config::NodeEndpoint::Shadowsocks(n) => (
                 Protocol::ShadowSocks,
-                format!("{}:{}", n.server, n.port),
-                false,
+                true,
                 Security::Cipher {
                     name: n.method.clone(),
                     authenticated: true,
@@ -226,8 +176,7 @@ impl Property {
             ),
             daer_config::NodeEndpoint::Trojan(n) => (
                 Protocol::Trojan,
-                format!("{}:{}", n.server, n.port),
-                false,
+                true,
                 Security::Tls {
                     server_name: n.tls.sni.clone().unwrap_or_else(|| n.server.clone()),
                     allow_insecure_requested: n.tls.allow_insecure,
@@ -235,7 +184,6 @@ impl Property {
             ),
             daer_config::NodeEndpoint::AnyTls(n) => (
                 Protocol::AnyTls,
-                format!("{}:{}", n.server, n.port),
                 true,
                 Security::Tls {
                     server_name: n.tls.sni.clone().unwrap_or_else(|| n.server.clone()),
@@ -244,7 +192,6 @@ impl Property {
             ),
             daer_config::NodeEndpoint::Hysteria2(n) => (
                 Protocol::Hysteria2,
-                format!("{}:{}", n.server, n.ports.to_link_port()),
                 true,
                 Security::Tls {
                     server_name: n.tls.sni.clone().unwrap_or_else(|| n.server.clone()),
@@ -256,66 +203,35 @@ impl Property {
             // wire (ADR-0028).
             daer_config::NodeEndpoint::Vless(n) => (
                 Protocol::Vless,
-                format!("{}:{}", n.server, n.port),
-                n.flow.is_vision(),
+                true,
                 security_property(&n.security, &n.server),
             ),
             daer_config::NodeEndpoint::Vmess(n) => (
                 Protocol::Vmess,
-                format!("{}:{}", n.server, n.port),
                 true,
-                security_property(&n.security, &n.server),
-            ),
-            daer_config::NodeEndpoint::Unsupported { scheme, .. } => (
-                Protocol::Other(scheme.clone()),
-                String::new(),
-                false,
-                Security::None,
+                match &n.security {
+                    daer_config::SecurityConfig::None {} => Security::Cipher {
+                        name: "vmess-aead".into(),
+                        authenticated: true,
+                    },
+                    security => security_property(security, &n.server),
+                },
             ),
         };
 
         Self {
+            remark: node.endpoint.name().unwrap_or_default().to_owned(),
             name,
-            address,
+            address: node.default_name(),
+            server: node
+                .endpoint
+                .server_port()
+                .0
+                .trim_matches(['[', ']'])
+                .to_owned(),
             protocol,
-            udp,
+            udp: udp && !node.link_options.disable_udp,
             subscription_name: node.subscription_name().to_owned(),
-            security,
-        }
-    }
-
-    /// The subscription name this node was loaded from, or `""`.
-    #[must_use]
-    pub fn subscription_name(&self) -> &str {
-        &self.subscription_name
-    }
-
-    /// Derives the static properties of a node link (`node { name: link }`).
-    ///
-    /// The address is the proxy's `host:port`; a link this build does not speak
-    /// yet keeps its scheme in [`Protocol::Other`] instead of being rejected, so
-    /// the node list can still be displayed.
-    pub fn from_link(
-        name: impl Into<String>,
-        link: &str,
-        subscription_name: impl Into<String>,
-    ) -> Self {
-        let link = link.trim();
-        let (protocol, address) = match link.split_once("://") {
-            Some((scheme, rest)) => (Protocol::from_scheme(scheme), authority_of(rest)),
-            None => (Protocol::Other(link.to_owned()), String::new()),
-        };
-        let udp = matches!(
-            protocol,
-            Protocol::Direct | Protocol::Socks5 | Protocol::AnyTls | Protocol::Hysteria2
-        );
-        let security = security_of(&protocol, link, &address);
-        Self {
-            name: name.into(),
-            address,
-            protocol,
-            udp,
-            subscription_name: subscription_name.into(),
             security,
         }
     }
@@ -323,131 +239,15 @@ impl Property {
     pub fn direct() -> Self {
         Self {
             name: "direct".to_owned(),
+            remark: String::new(),
             address: String::new(),
+            server: String::new(),
             protocol: Protocol::Direct,
             udp: true,
             subscription_name: String::new(),
             security: Security::None,
         }
     }
-}
-
-/// Derives a node's security identity from its link.
-///
-/// Deliberately structural: it reads the scheme, the cipher name and the `sni` parameter, and
-/// nothing else. The password, the key and the certificate are not touched, so this cannot leak
-/// them even if its output is pasted into a bug report.
-fn security_of(protocol: &Protocol, link: &str, address: &str) -> Security {
-    match protocol {
-        Protocol::Direct => Security::None,
-        Protocol::Socks5 | Protocol::Http | Protocol::Https => Security::Plaintext,
-        Protocol::ShadowSocks => {
-            // A shadowsocks link carries the cipher in its base64 credentials; only the name is
-            // needed, and an unparseable link reports why rather than a guess.
-            match daer_proxy_protocols::shadowsocks::Link::parse(link) {
-                Ok(parsed) => Security::Cipher {
-                    name: parsed.cipher.to_string(),
-                    authenticated: true,
-                },
-                Err(_) => {
-                    // Fall back to the scheme-visible part: the cipher is in the credentials,
-                    // which did not parse, so nothing is claimed about authenticity.
-                    Security::Cipher {
-                        name: "unparseable".to_owned(),
-                        authenticated: false,
-                    }
-                }
-            }
-        }
-        Protocol::Trojan => match daer_proxy_protocols::trojan::Link::parse(link) {
-            Ok(parsed) => Security::Tls {
-                server_name: parsed.server_name,
-                allow_insecure_requested: parsed.allow_insecure,
-            },
-            Err(_) => Security::Tls {
-                server_name: address.split(':').next().unwrap_or_default().to_owned(),
-                allow_insecure_requested: false,
-            },
-        },
-        Protocol::AnyTls => {
-            let sni = link
-                .split_once('?')
-                .and_then(|(_, q)| {
-                    q.split('&').find_map(|pair| {
-                        let (k, v) = pair.split_once('=')?;
-                        if k == "sni" || k == "peer" {
-                            Some(v.to_owned())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_else(|| address.split(':').next().unwrap_or_default().to_owned());
-            Security::Tls {
-                server_name: sni,
-                allow_insecure_requested: link.contains("allowInsecure=1")
-                    || link.contains("allow_insecure=1")
-                    || link.contains("insecure=1")
-                    || link.contains("insecure=true"),
-            }
-        }
-        Protocol::Hysteria2 => {
-            let sni = link
-                .split_once('?')
-                .and_then(|(_, q)| {
-                    q.split('&').find_map(|pair| {
-                        let (k, v) = pair.split_once('=')?;
-                        if k == "sni" || k == "peer" {
-                            Some(v.to_owned())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_else(|| address.split(':').next().unwrap_or_default().to_owned());
-            Security::Tls {
-                server_name: sni,
-                allow_insecure_requested: link.contains("insecure=1")
-                    || link.contains("insecure=true")
-                    || link.contains("allowInsecure=1")
-                    || link.contains("allow_insecure=1"),
-            }
-        }
-        // An unknown scheme is not evidence of plaintext. `vmess://` and
-        // `vless://` carry their own cryptography; reporting them as plaintext
-        // would be a false alarm that trains an operator to ignore the report.
-        Protocol::Vless | Protocol::Vmess => match daer_config::NodeEndpoint::from_link(link) {
-            Ok(endpoint) => match &endpoint {
-                daer_config::NodeEndpoint::Vless(node) => {
-                    security_property(&node.security, &node.server)
-                }
-                daer_config::NodeEndpoint::Vmess(node) => {
-                    security_property(&node.security, &node.server)
-                }
-                _ => Security::Unimplemented {
-                    scheme: "not a vless/vmess link".to_owned(),
-                },
-            },
-            Err(error) => Security::Unimplemented {
-                scheme: format!("vless/vmess ({error})"),
-            },
-        },
-        Protocol::Other(scheme) => Security::Unimplemented {
-            scheme: scheme.clone(),
-        },
-    }
-}
-
-/// Strips `user:pass@`, the path, and the query from a link's remainder.
-fn authority_of(rest: &str) -> String {
-    let authority = rest
-        .rsplit_once('@')
-        .map_or(rest, |(_, authority)| authority);
-    authority
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 /// Reports what security layer a parsed node actually applies.
@@ -479,47 +279,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_protocol_schemes() {
-        assert_eq!(Protocol::from_scheme("SOCKS5"), Protocol::Socks5);
-        assert_eq!(Protocol::from_scheme("socks"), Protocol::Socks5);
-        // `vmess` and `vless` are protocols now (ADR-0028/ADR-0030), not "other". A scheme with
-        // no layer behind it stays `Other`, which is what the report uses to say "unimplemented"
-        // rather than guessing.
-        assert_eq!(Protocol::from_scheme("vmess"), Protocol::Vmess);
-        assert_eq!(Protocol::from_scheme("vless"), Protocol::Vless);
-        assert_eq!(
-            Protocol::from_scheme("tuic"),
-            Protocol::Other("tuic".to_owned())
-        );
-    }
-
-    #[test]
-    fn derives_properties_from_links() {
-        let property = Property::from_link("HK", "socks5://u:p@1.2.3.4:1080/?x=1", "sub");
+    fn typed_properties_match_the_parsed_link_without_credentials() {
+        let mut node = daer_config::Node::from_link("socks://u:secret@192.0.2.1:1080#HK").unwrap();
+        node.subscription = Some("panel".into());
+        let property = Property::from_node(&node);
         assert_eq!(property.protocol, Protocol::Socks5);
-        assert_eq!(property.address, "1.2.3.4:1080");
-        assert!(property.udp);
-        assert_eq!(property.subscription_name, "sub");
-        assert_eq!(property.subscription_name(), "sub");
-
-        let property = Property::from_link("web", "http://proxy.example:8080", "");
-        assert_eq!(property.protocol, Protocol::Http);
-        assert_eq!(property.address, "proxy.example:8080");
-        assert!(!property.udp);
-
-        // A `vmess://` payload that is not base64 JSON still reports the *protocol* correctly:
-        // the report's job is to name what the link claims, and the dial-time refusal names why
-        // it cannot be used.
-        let property = Property::from_link("future", "vmess://eyJhZGQiOiJ4In0", "");
-        assert_eq!(property.protocol, Protocol::Vmess);
-        assert!(
-            matches!(
-                property.security,
-                Security::Unimplemented { ref scheme } if scheme.contains("vmess")
-            ),
-            "{:?}",
-            property.security
-        );
+        assert_eq!(property.address, "192.0.2.1:1080");
+        assert_eq!(property.subscription_name, "panel");
+        assert!(!format!("{property:?}").contains("secret"));
+        assert!(daer_config::Node::from_link("tuic://secret@192.0.2.1:443").is_err());
     }
 
     #[test]

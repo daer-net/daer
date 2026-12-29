@@ -74,44 +74,29 @@ async fn load_resolved_for_probe(
     if let Some(mark) = detect_so_mark() {
         socket_cfg = socket_cfg.with_mark(mark);
     }
-    daer_control::load_resolved_with_socket_config(
+    let resolved = daer_control::load_resolved_with_socket_config(
         config_path,
         daer_control::subscription::DEFAULT_TIMEOUT,
         socket_cfg,
     )
-    .await
+    .await?;
+    for warning in &resolved.warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(resolved)
 }
 
-/// Converts a decoded subscription body into normalized `Node`s using the exact same
-/// `#fragment` -> `percent_decode` -> `SlugDeduplicator` contract as `daer-control`.
 fn decode_subscription_nodes(
     decoded: &daer_outbound::subscription::Decoded,
     source_label: &str,
 ) -> Vec<daer_config::Node> {
-    let mut nodes = Vec::new();
-    let mut dedup = daer_primitives::node_id::SlugDeduplicator::new();
-    for (index, raw_link) in decoded.links.iter().enumerate() {
-        let link = daer_outbound::subscription::normalize_link(raw_link);
-        let raw_fragment = link
-            .split_once('#')
-            .map(|(_, frag)| daer_primitives::encoding::percent_decode(frag))
-            .unwrap_or_default();
-        match daer_config::Node::from_link(&link) {
-            Ok(mut node) => {
-                if !matches!(node.endpoint, NodeEndpoint::Unsupported { .. }) {
-                    let slug = dedup.next_slug(&raw_fragment, index);
-                    node.name = Some(slug);
-                }
-                nodes.push(node);
-            }
-            // Never echo the raw link: it carries credentials in its userinfo.
-            Err(error) => {
-                eprintln!("{source_label}: skipping a link this build cannot parse: {error}")
-            }
-        }
+    let nodes = daer_control::import_links(&decoded.links);
+    for warning in daer_control::subscription::link_warnings(&nodes) {
+        eprintln!("{source_label}: {warning}");
     }
-    for rejected in &decoded.rejected {
-        eprintln!("{source_label}: skipping unrecognized line: {rejected}");
+    let rejected = decoded.rejected.len() + decoded.links.len() - nodes.len();
+    if rejected > 0 {
+        eprintln!("{source_label}: skipped {rejected} invalid or unsupported entries");
     }
     nodes
 }
@@ -133,6 +118,8 @@ pub struct ProbeNodeOptions {
     pub config: Option<std::path::PathBuf>,
     pub timeout: Duration,
     pub url: Option<String>,
+    pub method: daer_outbound::HttpMethod,
+    pub udp_dns: Vec<String>,
     /// List nodes without probing connectivity.
     pub list: bool,
     /// Sort batch probe results by latency (fastest operational first).
@@ -506,7 +493,12 @@ async fn resolve_node(
     if options.node.contains("://") {
         return daer_config::Node::from_link(&options.node)
             .map(|node| (node, None, None))
-            .map_err(|e| anyhow::anyhow!("invalid node link {:?}: {e}", options.node));
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "invalid or unsupported node link {}",
+                    daer_observe::RedactedLink::new(&options.node)
+                )
+            });
     }
     let config_path = crate::resolve_config(options.config.clone()).map_err(|e| {
         anyhow::anyhow!(
@@ -555,103 +547,6 @@ fn describe(failure: &Failure) -> &str {
     }
 }
 
-/// The `[protocol]` label a report prints.
-fn protocol_name(node: &daer_config::Node) -> &str {
-    match &node.endpoint {
-        NodeEndpoint::Socks5(_) => "socks5",
-        NodeEndpoint::Http(_) => "http",
-        NodeEndpoint::Shadowsocks(_) => "shadowsocks",
-        NodeEndpoint::Trojan(_) => "trojan",
-        NodeEndpoint::AnyTls(_) => "anytls",
-        NodeEndpoint::Hysteria2(_) => "hysteria2",
-        NodeEndpoint::Vless(_) => "vless",
-        NodeEndpoint::Vmess(_) => "vmess",
-        NodeEndpoint::Unsupported { scheme, .. } => scheme.as_str(),
-    }
-}
-
-/// A concise security summary for `--list` output.
-fn security_summary(node: &daer_config::Node) -> String {
-    match &node.endpoint {
-        NodeEndpoint::Vless(v) => match &v.security {
-            daer_config::SecurityConfig::None {} => "plaintext".to_owned(),
-            daer_config::SecurityConfig::Tls(t) => format!(
-                "tls{}",
-                t.sni
-                    .as_deref()
-                    .map(|s| format!(" ({s})"))
-                    .unwrap_or_default()
-            ),
-            daer_config::SecurityConfig::Reality(r) => format!("reality ({})", r.sni),
-        },
-        NodeEndpoint::Vmess(v) => match &v.security {
-            daer_config::SecurityConfig::None {} => "aead".to_owned(),
-            daer_config::SecurityConfig::Tls(t) => format!(
-                "tls{}",
-                t.sni
-                    .as_deref()
-                    .map(|s| format!(" ({s})"))
-                    .unwrap_or_default()
-            ),
-            daer_config::SecurityConfig::Reality(r) => format!("reality ({})", r.sni),
-        },
-        NodeEndpoint::Shadowsocks(s) => s.method.to_string(),
-        NodeEndpoint::Trojan(t) => format!(
-            "tls{}",
-            t.tls
-                .sni
-                .as_deref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default()
-        ),
-        NodeEndpoint::AnyTls(a) => format!(
-            "tls{}",
-            a.tls
-                .sni
-                .as_deref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default()
-        ),
-        NodeEndpoint::Hysteria2(h) => {
-            let sni = h
-                .tls
-                .sni
-                .as_deref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default();
-            if h.ports.ranges.len() > 1 || h.ports.ranges.first().is_some_and(|(lo, hi)| lo != hi) {
-                format!("quic+tls{sni} [hop]")
-            } else {
-                format!("quic+tls{sni}")
-            }
-        }
-        NodeEndpoint::Socks5(_) | NodeEndpoint::Http(_) => "plaintext".to_owned(),
-        NodeEndpoint::Unsupported { .. } => "unsupported".to_owned(),
-    }
-}
-
-fn node_endpoint_str(node: &daer_config::Node) -> String {
-    match &node.endpoint {
-        NodeEndpoint::Socks5(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::Http(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::Shadowsocks(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::Trojan(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::AnyTls(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::Hysteria2(e) => {
-            if let Some(&(lo, hi)) = e.ports.ranges.first()
-                && lo != hi
-            {
-                format!("{}:{lo}-{hi}", e.server)
-            } else {
-                format!("{}:{}", e.server, e.port())
-            }
-        }
-        NodeEndpoint::Vless(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::Vmess(e) => format!("{}:{}", e.server, e.port),
-        NodeEndpoint::Unsupported { .. } => "-".to_owned(),
-    }
-}
-
 /// Prints a formatted node catalog without running active network probes.
 fn render_node_list(
     nodes: &[daer_config::Node],
@@ -664,13 +559,15 @@ fn render_node_list(
             .iter()
             .enumerate()
             .map(|(i, n)| {
+                let property = daer_outbound::Property::from_node(n);
                 serde_json::json!({
                     "index": i + 1,
-                    "node": n.label(),
+                    "node": property.name,
                     "subscription": n.subscription,
-                    "protocol": protocol_name(n),
-                    "endpoint": node_endpoint_str(n),
-                    "security": security_summary(n),
+                    "protocol": property.protocol.as_str(),
+                    "udp": property.udp,
+                    "endpoint": property.address,
+                    "security": property.security.describe(),
                 })
             })
             .collect();
@@ -704,12 +601,13 @@ fn render_node_list(
         Align::Left,
     ]);
     for (idx, node) in nodes.iter().enumerate() {
+        let property = daer_outbound::Property::from_node(node);
         table.push_row([
             (idx + 1).to_string(),
-            node.label(),
-            protocol_name(node).to_owned(),
-            node_endpoint_str(node),
-            security_summary(node),
+            property.name,
+            property.protocol.as_str().to_owned(),
+            property.address,
+            property.security.describe(),
         ]);
     }
     print!("{}", table.render(style));
@@ -724,12 +622,12 @@ async fn probe_one(
     pool: Option<ProbePool>,
     so_mark: Option<u32>,
 ) -> NodeReport {
-    let protocol = protocol_name(&node).to_owned();
+    let property = daer_outbound::Property::from_node(&node);
     let is_udp_only = matches!(node.endpoint, NodeEndpoint::Hysteria2(_));
     let mut report = NodeReport {
-        label: node.label(),
-        protocol,
-        endpoint: None,
+        label: property.name,
+        protocol: property.protocol.as_str().to_owned(),
+        endpoint: Some(property.address),
         dns_ms: None,
         tcp_ms: None,
         handshake_ms: None,
@@ -738,23 +636,7 @@ async fn probe_one(
         outcome: Ok(()),
     };
 
-    let (server, port) = match &node.endpoint {
-        NodeEndpoint::Socks5(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::Http(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::Shadowsocks(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::Trojan(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::AnyTls(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::Hysteria2(e) => (e.server.as_str(), e.port()),
-        NodeEndpoint::Vless(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::Vmess(e) => (e.server.as_str(), e.port),
-        NodeEndpoint::Unsupported { scheme, .. } => {
-            report.outcome = Err(Failure::Unsupported(format!(
-                "unsupported protocol {scheme:?}"
-            )));
-            return report;
-        }
-    };
-    report.endpoint = (!server.is_empty()).then(|| node_endpoint_str(&node));
+    let (server, port) = node.endpoint.server_port();
 
     // Target authority for end-to-end probing
     let probe_url_str = options.url.as_deref().unwrap_or(DEFAULT_PROBE_URL);
@@ -981,9 +863,12 @@ async fn probe_one(
     // (correctly) reset, and the probe blamed the node. `check_through` hands the established
     // tunnel to the same client the health checker uses, so TLS for an `https://` URL is
     // negotiated *inside* the tunnel, which is what a TLS probe means.
-    let checker = daer_outbound::HttpChecker::new(daer_outbound::HttpMethod::Get, options.timeout);
+    let checker = daer_outbound::HttpChecker::new(options.method, options.timeout);
     let e2e_start = Instant::now();
-    match checker.check_through(stream, &check_url).await {
+    match checker
+        .check_candidate(stream, &check_url, &dialer, &options.udp_dns)
+        .await
+    {
         Ok(_) => {
             let e2e_ms = e2e_start.elapsed().as_millis();
             report.e2e_ms = Some(e2e_ms);
@@ -1009,7 +894,9 @@ async fn probe_one(
                     .trace
                     .push(format!("  e2e probe       : failed ({other})")),
             }
-            report.outcome = Err(Failure::EndToEnd(format!("e2e HTTP probe failed: {error}")));
+            report.outcome = Err(Failure::EndToEnd(format!(
+                "end-to-end probe failed: {error}"
+            )));
         }
     }
     report
@@ -1119,6 +1006,9 @@ async fn probe_pool(
         let value = serde_json::json!({
             "schema": 1,
             "kind": "probe",
+            "socket_mark": so_mark,
+            "local_interception_possible": so_mark.is_none() && local_daemon_running(),
+            "udp_dns_required": !options.udp_dns.is_empty(),
             "source": source,
             "operational": operational,
             "total": ordered.len(),
@@ -1260,11 +1150,7 @@ async fn probe_sub(sub: &str, options: &ProbeNodeOptions) -> anyhow::Result<()> 
         )
     })?;
     let resolved = load_resolved_for_probe(&config_path).await?;
-    let sub_entry = resolved
-        .subscriptions
-        .subscriptions
-        .iter()
-        .find(|s| s.name == sub);
+    let sub_entry = resolved.subscriptions.iter().find(|s| s.name == sub);
     let mut matching = Vec::new();
     let mut matching_indices = Vec::new();
     for (idx, node) in resolved.config.node.iter().enumerate() {
@@ -1275,7 +1161,6 @@ async fn probe_sub(sub: &str, options: &ProbeNodeOptions) -> anyhow::Result<()> 
     }
     if matching.is_empty() {
         let known: Vec<&str> = resolved
-            .subscriptions
             .subscriptions
             .iter()
             .map(|s| s.name.as_str())
@@ -1399,35 +1284,11 @@ pub async fn probe_election(options: ProbeElectionOptions) -> anyhow::Result<()>
         );
     };
 
-    let mut matching = Vec::new();
-    let mut matching_indices = Vec::new();
-    if let Some(group_name) = &election.group {
-        let group = resolved
-            .config
-            .group
-            .iter()
-            .find(|g| &g.name == group_name)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "election {:?} names unknown group {group_name:?}",
-                    election.name
-                )
-            })?;
-        for (idx, node) in resolved.config.node.iter().enumerate() {
-            if daer_control::group_mentions_node(group, node) {
-                matching.push(node.clone());
-                matching_indices.push(idx);
-            }
-        }
-    } else if let Some(node_name) = &election.node {
-        for (idx, node) in resolved.config.node.iter().enumerate() {
-            if node.label() == *node_name || node.name.as_deref() == Some(node_name.as_str()) {
-                matching.push(node.clone());
-                matching_indices.push(idx);
-                break;
-            }
-        }
-    }
+    let matching_indices: Vec<_> = resolved.candidate_indices(&election.name).collect();
+    let matching: Vec<_> = matching_indices
+        .iter()
+        .map(|&index| resolved.config.node[index].clone())
+        .collect();
 
     if matching.is_empty() {
         bail!(
@@ -1458,6 +1319,14 @@ pub async fn probe_election(options: ProbeElectionOptions) -> anyhow::Result<()>
             .filter(|d| !d.is_zero())
             .unwrap_or(Duration::from_secs(5))
     });
+    let (method, udp_dns) = if resolved_probe.mode == daer_config::ProbeMode::Url {
+        (
+            daer_outbound::HttpMethod::parse(&resolved_probe.method)?,
+            resolved_probe.udp_dns,
+        )
+    } else {
+        (daer_outbound::HttpMethod::Get, Vec::new())
+    };
     let url = options.url.or(resolved_probe.url);
 
     let probe_opts = ProbeNodeOptions {
@@ -1468,6 +1337,8 @@ pub async fn probe_election(options: ProbeElectionOptions) -> anyhow::Result<()>
         config: options.config,
         timeout,
         url,
+        method,
+        udp_dns,
         list: false,
         sort: options.sort,
         verbose: options.verbose,
@@ -1509,6 +1380,8 @@ pub async fn probe_url(options: ProbeUrlOptions) -> anyhow::Result<()> {
             config: options.config,
             timeout: options.timeout,
             url: Some(options.url),
+            method: daer_outbound::HttpMethod::Get,
+            udp_dns: Vec::new(),
             list: false,
             sort: false,
             verbose: false,

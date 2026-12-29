@@ -4,7 +4,7 @@
 - Date: 2026-11-06
 - Amended: 2026-11-12 — the translation unit is `datapath.bpf.c` and the object is `datapath.bpf.o`
 - Refines: [ADR-0020](0020-datapath-is-daer-own.md)
-- Enforced by: [INV-DATAPATH-ABI-01](../dev/invariants.md)
+- Enforced by: [INV-DATAPATH-ABI-01](../dev/standards/registry.md)
 
 ## Context
 

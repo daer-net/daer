@@ -135,13 +135,19 @@ impl Scratch {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or_default();
+        // Keep space for Unix socket names under worktree-local TMPDIRs.
         let path = std::env::temp_dir().join(format!(
-            "daer-test-{tag}-{}-{nanos:032x}-{}",
+            "daer-{tag}-{}-{nanos:x}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).expect("creates the scratch directory");
+        // Refuse a collision. Only Drop may remove the directory we created.
+        let mut directory = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+        directory
+            .create(&path)
+            .expect("creates a fresh scratch directory");
         Self { path }
     }
 

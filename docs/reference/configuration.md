@@ -337,9 +337,16 @@ declare it as a `[[subscription]]` and the node pool is filled on load and on ev
 [[subscription]]
 name = "panel"
 url = "https://example.com/api/subscribe?token=..."
+persist = true
 # Every node this subscription contributes is carried through this node.
 # detour = "inner"
 ```
+
+Each `[[subscription]]` requires `name` and `url`. Replace bare URLs and unnamed
+entries with named tables. Replace `subtag(...)` and `subscription(...)` with `sub(...)`.
+The optional `persist` flag defaults to `false`. Refresh old line caches online once.
+Set `persist = true` to retain a private [subscription snapshot](../how-to/configuration/subscriptions.md#4-cache-location-and-failure-policy).
+Every subscription must contribute a supported node from the response or cache.
 
 A subscription link cannot carry a detour (it is another panel's format), so a
 subscription-wide `detour` is declared here. The target may be an inline node or another
@@ -365,7 +372,9 @@ selection rule and no probe. An election consumes it.
 | `name` | string | Required | Unique pool name. Elections reference it with `group = "…"`. |
 | `filters` | list of string | `[]` | Filter expressions selecting nodes (e.g. `sub(my-sub) && !name(keyword: 'Expire')`). |
 
-A node that no group selects is still a resource, but no election can reach it. A single
+[Group filters](../how-to/configuration/groups-and-elections.md#1-group-filters) support
+`name`, `remark`, `sub`, `server`, `protocol` and `udp`. An election referenced by routing requires
+at least one selectable candidate. A single
 node can be an election input directly (`node = "…"`), so a singleton group is optional.
 
 ---
@@ -384,12 +393,16 @@ An election is the **routing target** and the rule that elects one node from its
 | `mode` | string | `"server"` | `"server"` probes the node's own server port (cheap liveness); `"url"` requests a URL **through** the node and measures the end-to-end path. |
 | `url` | string | unset | Required when `mode = "url"`; rejected when `mode = "server"`. |
 | `method` | string | `"HEAD"` | HTTP method for a URL probe: `HEAD` or `GET`. |
-| `udp-dns` | list of string | `["1.1.1.1:53", "8.8.8.8:53", "2001:4860:4860::8888:53"]` | Hosts probed over UDP DNS for server-mode liveness. A bare IP uses port 53; a name is reported and skipped rather than resolved silently. |
+| `udp-dns` | list of string | `["1.1.1.1:53", "8.8.8.8:53", "2001:4860:4860::8888:53"]` | Server mode uses the listed defaults. URL mode defaults to `[]`. A nonempty list in URL mode additionally requires a matching reply through the node from one listed literal IP. A bare IP uses port 53. |
 | `interval` | duration | `"30s"` | Probe cadence; `0s` disables probing. A latency election must keep probing enabled. |
 | `timeout` | duration | `"5s"` | Per-probe deadline. |
 | `tolerance` | duration | `"0s"` | Moving-average switch threshold; only valid for `type = "min-moving-avg"`. May be negative. |
 | `failure-threshold` | integer | `3` | Consecutive runtime dial failures before a candidate enters passive cooldown and traffic fails over (`0` disables passive cooldown). |
 | `cooldown` | duration | `"30s"` | How long a passively cooled-down candidate is skipped before being retried (`"0s"` disables passive cooldown). Cleared early by a successful dial or healthy probe. If every candidate is cooling, selection falls back to the best one rather than refusing all flows. |
+
+URL mode requires a positive interval. After startup or reload automatic selection
+waits for the first HTTP 2xx response through a candidate. Failed candidates remain
+ineligible until recovery. An explicit runtime pin bypasses this ranking.
 
 A **manual** election is never scheduled for probing, so it rejects all probe keys; use
 `daer probe election <ELECTION>` or `daer probe node` for on-demand measurement. Probe settings
@@ -528,6 +541,7 @@ first; this table only answers what routing may do when it did not produce a uni
 | :--- | :--- | :--- | :--- |
 | `enabled` | boolean | unset | Required whenever a `domain(...)` rule exists (including a domain set from a rule provider). `true` allows a bounded inspection of the first bytes; `false` routes by the remaining facts. |
 | `timeout` | duration | unset | Required with `enabled = true`, forbidden with `enabled = false`. The total TCP wait budget; UDP parses only the first datagram and never waits. |
+| `override-destination` | boolean | `false` | Optional with `enabled = true`, forbidden otherwise. Controls whether an uncorroborated sniffed name (not present in `DnsSnooper` for `(client, dst_ip)`) may replace the literal destination IP when dialing a proxy outbound ([ADR-0065](../adr/0065-sniff-dial-authority.md)). Fake-IP, unique DNS snooper hits, and DNS-corroborated sniff disambiguations always supply the proxy dial domain. |
 
 The fixed source order is:
 
@@ -538,8 +552,11 @@ Fake-IP
   > address
 ```
 
-A `domain(...)` rule with no `[routing.sniff] enabled` is a load error. A `timeout` without
-`enabled = true` is also a load error: there is exactly one way to disable payload inspection.
+A `domain(...)` rule with no `[routing.sniff] enabled` is a load error. A `timeout` or
+`override-destination` without `enabled = true` is also a load error: there is exactly one way to
+disable payload inspection. By default (`override-destination = false`), uncorroborated sniffed
+names (such as REALITY decoy SNIs, TLS ECH outer SNIs, custom CDN IPs, or literal-IP flows) still
+match `domain(...)` routing rules while keeping the client's literal destination IP on the proxy leg.
 
 ---
 

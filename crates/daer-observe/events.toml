@@ -55,23 +55,6 @@ message = "datapath attached"
 fields = ["port", "namespace", "device", "peer", "lan", "wan", "object"]
 
 [[events]]
-name = "DaemonDatapathRebuilt"
-code = "daemon.datapath_rebuilt"
-level = "info"
-message = "generation rebuilt with the datapath's flow facts"
-fields = ["generation"]
-
-[[events]]
-name = "DaemonDatapathRebuildFailed"
-code = "daemon.datapath_rebuild_failed"
-level = "warn"
-message = "could not rebuild the generation with the datapath's flow facts"
-fields = ["error"]
-counter = "daemon.datapath_rebuild_failed"
-rate = "daemon.datapath_rebuild_failed"
-remediation = "mac/dscp/pname rules will not match until the generation rebuild succeeds; fix the reported error and reload."
-
-[[events]]
 name = "DaemonConfigWarning"
 code = "daemon.config_warning"
 level = "warn"
@@ -509,8 +492,8 @@ fields = ["entries"]
 name = "SubscriptionLinkRejected"
 code = "subscription.link_rejected"
 level = "warn"
-message = "unsupported subscription node link (skipped)"
-fields = ["scheme", "node", "error"]
+message = "invalid or unsupported subscription link"
+fields = ["scheme", "link", "index"]
 counter = "subscription.link_rejected"
 rate = "subscription.link_rejected"
 remediation = "The link is not usable by this build; remove it or use a supported protocol. The link is redacted."
@@ -1028,16 +1011,6 @@ rate = "datapath.object_missing"
 remediation = "Run `cargo xtask ebpf` or install the packaged datapath object at the configured path."
 
 [[events]]
-name = "DatapathCleanupFailed"
-code = "datapath.cleanup_failed"
-level = "warn"
-message = "datapath cleanup failed"
-fields = ["error"]
-counter = "datapath.cleanup_failed"
-rate = "datapath.cleanup_failed"
-remediation = "The ingress namespace is private; stopping the process releases it. Inspect the namespace with `nsenter --mount=/proc/<pid>/ns/mnt ip netns list` while the process lives."
-
-[[events]]
 name = "DatapathIpv6Unavailable"
 code = "datapath.ipv6_unavailable"
 level = "warn"
@@ -1046,26 +1019,6 @@ fields = ["component", "error"]
 counter = "datapath.ipv6_unavailable"
 rate = "datapath.ipv6_unavailable"
 remediation = "Enable IPv6 forwarding/routing on the host if IPv6 clients are expected; IPv4 is unaffected."
-
-[[events]]
-name = "DatapathSysctlRestoreFailed"
-code = "datapath.sysctl_restore_failed"
-level = "warn"
-message = "could not restore a host sysctl"
-fields = ["path", "error"]
-counter = "datapath.sysctl_restore_failed"
-rate = "datapath.sysctl_restore_failed"
-remediation = "The value is per-device and disappears with `daer0`; inspect `/proc/sys/net/ipv4/conf/daer0` while the device exists."
-
-[[events]]
-name = "DatapathPeerDetachFailed"
-code = "datapath.peer_detach_failed"
-level = "warn"
-message = "could not detach the peer ingress link"
-fields = ["error"]
-counter = "datapath.peer_detach_failed"
-rate = "datapath.peer_detach_failed"
-remediation = "The link is fd-owned and detaches with the process. Inspect `bpftool link show`; no qdisc or persistent filter is created."
 
 [[events]]
 name = "DatapathTelemetryFailed"

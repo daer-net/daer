@@ -51,7 +51,8 @@ default = "googledns"
 # 4. Routing rules — evaluated top to bottom; first match wins.
 #    `name` is optional: add it when you want a stable label in `daer route --why` and logs.
 [routing]
-default = "proxy"
+# Set to "proxy" once the pool has a selectable node.
+default = "block"
 
 [routing.sniff]
 enabled = true

@@ -388,7 +388,7 @@ int testpktgen_tcp_pure_syn_preserves_live_state(struct __sk_buff *skb)
 }
 
 /*
-  *: a pure SYN that reuses the tuple of a live ACTIVE flow (an illegal
+ * A pure SYN that reuses the tuple of a live ACTIVE flow (an illegal
  * mid-stream SYN the kernel answers with a challenge ACK) must not delete or
  * rewrite that flow's routing decision while the flow still belongs to the
  * current generation. Its liveness is still refreshed, a routingless entry
@@ -416,9 +416,12 @@ int testsetup_tcp_pure_syn_preserves_live_state(struct __sk_buff *skb)
 	key.sport = bpf_htons(41001);
 	key.dport = bpf_htons(443);
 	key.l4proto = IPPROTO_TCP;
+	/* A new guest may have less than ten seconds of uptime. Compare
+	 * against the timestamp actually seeded, even on a very young kernel. */
 	now = bpf_ktime_get_ns();
+	now -= now > 10000000000ULL ? 10000000000ULL : now / 2;
 	live_state.state = TCP_STATE_ACTIVE;
-	live_state.last_seen_ns = now - 10000000000ULL;
+	live_state.last_seen_ns = now;
 	live_state.meta.data.has_routing = 1;
 	live_state.meta.data.outbound = OUTBOUND_USER_DEFINED_MIN;
 	live_state.routing_epoch_slot = routing_epoch_slot_encode(0);
@@ -440,7 +443,7 @@ int testsetup_tcp_pure_syn_preserves_live_state(struct __sk_buff *skb)
 		return DAER_TC_DROP;
 	if (cur_state->meta.data.outbound != OUTBOUND_USER_DEFINED_MIN)
 		return DAER_TC_DROP;
-	if (cur_state->last_seen_ns <= bpf_ktime_get_ns() - 10000000000ULL)
+	if (cur_state->last_seen_ns <= live_state.last_seen_ns)
 		return DAER_TC_DROP;
 	if (ab_read_stat(BPF_STATS_SYN_REBIND_REJECTED) != before + 1)
 		return DAER_TC_DROP;
@@ -454,7 +457,7 @@ int testsetup_tcp_pure_syn_preserves_live_state(struct __sk_buff *skb)
 		return DAER_TC_DROP;
 	__builtin_memset(&live_state, 0, sizeof(live_state));
 	live_state.state = TCP_STATE_ACTIVE;
-	live_state.last_seen_ns = now - 10000000000ULL;
+	live_state.last_seen_ns = now;
 	if (bpf_map_update_elem(&conn_state_map, &key, &live_state, BPF_ANY))
 		return DAER_TC_DROP;
 	cur_state = mark_tcp_seen(&key, &tcph, false,
@@ -477,7 +480,7 @@ int testsetup_tcp_pure_syn_preserves_live_state(struct __sk_buff *skb)
 		return DAER_TC_DROP;
 	__builtin_memset(&live_state, 0, sizeof(live_state));
 	live_state.state = TCP_STATE_ACTIVE;
-	live_state.last_seen_ns = now - 10000000000ULL;
+	live_state.last_seen_ns = now;
 	live_state.meta.data.has_routing = 1;
 	live_state.meta.data.outbound = OUTBOUND_USER_DEFINED_MIN;
 	live_state.routing_epoch_slot = routing_epoch_slot_encode(0);

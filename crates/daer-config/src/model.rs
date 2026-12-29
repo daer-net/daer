@@ -140,7 +140,7 @@ mod dns_rule_list {
     }
 }
 
-/// Parses a filter expression (`subtag(a) && !name(keyword: 'x')`).
+/// Parses a filter expression (`sub(a) && !name(keyword: 'x')`).
 ///
 /// # Errors
 ///
@@ -255,12 +255,29 @@ pub struct ProbeSettings {
         schemars(with = "crate::schema::mirror::HttpMethod")
     )]
     pub method: String,
-    /// DNS endpoints used by the server-liveness probe for datagram-carrying nodes.
+    /// Server-mode DNS targets or an explicit through-node requirement in URL mode.
     pub udp_dns: Vec<String>,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub interval: TimeSpan,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub timeout: TimeSpan,
+}
+
+impl ProbeSettings {
+    /// DNS probe destinations are literal addresses. Bare IPs use port 53.
+    pub fn dns_endpoint(entry: &str) -> Option<std::net::SocketAddr> {
+        let entry = entry.trim();
+        entry
+            .parse::<std::net::SocketAddr>()
+            .ok()
+            .or_else(|| {
+                entry
+                    .parse()
+                    .ok()
+                    .map(|ip| std::net::SocketAddr::new(ip, 53))
+            })
+            .filter(|addr| addr.port() != 0)
+    }
 }
 
 impl Default for ProbeSettings {
@@ -395,10 +412,10 @@ impl Election {
                 .method
                 .clone()
                 .unwrap_or_else(|| defaults.method.clone()),
-            udp_dns: self
-                .udp_dns
-                .clone()
-                .unwrap_or_else(|| defaults.udp_dns.clone()),
+            udp_dns: self.udp_dns.clone().unwrap_or_else(|| match mode {
+                ProbeMode::Url => Vec::new(),
+                ProbeMode::Server => defaults.udp_dns,
+            }),
             interval: self.interval.unwrap_or(defaults.interval),
             timeout: self.timeout.unwrap_or(defaults.timeout),
         }
@@ -574,15 +591,16 @@ impl<'de> Deserialize<'de> for WanInterface {
     }
 }
 
-/// One `[[subscription]]` entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
+/// A named source of node links.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Subscription {
-    /// Name used by `sub(...)` / `subtag()` filters.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    /// Namespace for node IDs, sub() filters and persisted snapshots.
+    pub name: String,
     pub url: String,
     /// Cache the last successful fetch next to the configuration.
+    #[serde(default)]
     pub persist: bool,
     /// Apply this detour to every node the subscription contributes (ADR-0044).
     ///
@@ -591,43 +609,6 @@ pub struct Subscription {
     /// node or another subscription node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detour: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for Subscription {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Url(String),
-            Table(Table),
-        }
-
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-        struct Table {
-            name: Option<String>,
-            url: String,
-            #[serde(default)]
-            persist: bool,
-            #[serde(default)]
-            detour: Option<String>,
-        }
-
-        Ok(match Repr::deserialize(d)? {
-            Repr::Url(url) => Self {
-                name: None,
-                url,
-                persist: false,
-                detour: None,
-            },
-            Repr::Table(table) => Self {
-                name: table.name,
-                url: table.url,
-                persist: table.persist,
-                detour: table.detour,
-            },
-        })
-    }
 }
 
 /// One `[[rule-set]]` entry. Internally this is still the rule provider spec:
@@ -669,6 +650,14 @@ pub enum ProviderFormat {
     Text,
 }
 
+/// Transport hints common to subscription URI schemes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LinkOptions {
+    pub disable_udp: bool,
+    pub request_tfo: bool,
+    pub request_fingerprint: bool,
+}
+
 /// One `[[node]]` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -688,6 +677,9 @@ pub struct Node {
     /// The subscription this node came from, filled in by the resolver.
     #[serde(skip)]
     pub subscription: Option<String>,
+    /// Provider restrictions on a URI. Structured nodes have no provider overrides.
+    #[serde(skip)]
+    pub link_options: LinkOptions,
 }
 
 impl Node {
@@ -704,20 +696,7 @@ impl Node {
             endpoint,
             detour: None,
             subscription: None,
-        }
-    }
-
-    /// Creates a node with a subscription name provenance.
-    pub fn with_subscription(
-        name: Option<String>,
-        endpoint: NodeEndpoint,
-        subscription: Option<String>,
-    ) -> Self {
-        Self {
-            name,
-            endpoint,
-            detour: None,
-            subscription,
+            link_options: LinkOptions::default(),
         }
     }
 
@@ -727,7 +706,7 @@ impl Node {
         Self::new(name, endpoint)
     }
 
-    /// The subscription name `sub(...)` / `subtag(...)` matches against, or `""` for an inline node.
+    /// The subscription name `sub(...)` matches against, or `""` for an inline node.
     #[must_use]
     pub fn subscription_name(&self) -> &str {
         self.subscription.as_deref().unwrap_or("")
@@ -755,12 +734,14 @@ impl Node {
     /// into a typed `Node`.
     pub fn from_link(link: &str) -> Result<Self, String> {
         let endpoint = NodeEndpoint::from_link(link)?;
+        let link_options = LinkOptions::parse(link)?;
         let name = endpoint.name().map(str::to_owned);
         Ok(Self {
             name,
             endpoint,
             detour: None,
             subscription: None,
+            link_options,
         })
     }
 
@@ -784,22 +765,7 @@ pub enum NodeEndpoint {
     Hysteria2(Hysteria2Node),
     Vless(VlessNode),
     Vmess(VmessNode),
-    #[serde(skip_deserializing)]
-    Unsupported {
-        scheme: String,
-        link: String,
-    },
 }
-
-pub type StructuredNode = NodeEndpoint;
-pub type Socks5Endpoint = Socks5Node;
-pub type HttpEndpoint = HttpNode;
-pub type ShadowsocksEndpoint = ShadowsocksNode;
-pub type TrojanEndpoint = TrojanNode;
-pub type AnyTlsEndpoint = AnyTlsNode;
-pub type Hysteria2Endpoint = Hysteria2Node;
-pub type VlessEndpoint = VlessNode;
-pub type VmessEndpoint = VmessNode;
 
 impl NodeEndpoint {
     /// Validates the semantic constraints of the structured node.
@@ -1028,9 +994,6 @@ impl NodeEndpoint {
                 validate_transport(&node.transport, "vmess")?;
                 Ok(())
             }
-            Self::Unsupported { scheme, .. } => {
-                Err(format!("unsupported node protocol {scheme:?}"))
-            }
         }
     }
 
@@ -1046,28 +1009,32 @@ impl NodeEndpoint {
             Self::Hysteria2(n) => n.name.as_deref(),
             Self::Vless(n) => n.name.as_deref(),
             Self::Vmess(n) => n.name.as_deref(),
-            Self::Unsupported { .. } => None,
         }
     }
 
     /// Default name for this node when name is omitted.
     #[must_use]
     pub fn default_name(&self) -> String {
+        let (host, port) = self.server_port();
+        let host = format_host(host);
         match self {
-            Self::Socks5(n) => format!("{}:{}", n.server, n.port),
-            Self::Http(n) => format!("{}:{}", n.server, n.port),
-            Self::Shadowsocks(n) => format!("{}:{}", n.server, n.port),
-            Self::Trojan(n) => format!("{}:{}", n.server, n.port),
-            Self::AnyTls(n) => format!("{}:{}", n.server, n.port),
-            Self::Hysteria2(n) => format!("{}:{}", n.server, n.ports.to_link_port()),
-            Self::Vless(n) => format!("{}:{}", n.server, n.port),
-            Self::Vmess(n) => format!("{}:{}", n.server, n.port),
-            // A name is printed, logged and shown in `daer probe`; the link is not. For a
-            // protocol this build cannot speak the link *is* all we have, so it is redacted
-            // rather than shown: `tuic://pw@host:443` carries a credential in its userinfo,
-            // and a diagnostic that echoes it writes a secret to stdout and to any log that
-            // captured it. The scheme is the part an operator needs.
-            Self::Unsupported { scheme, link } => redact_link(scheme, link),
+            Self::Hysteria2(node) => format!("{host}:{}", node.ports.to_link_port()),
+            _ => format!("{host}:{port}"),
+        }
+    }
+
+    /// Configured host and initial port, before name resolution or port hopping.
+    #[must_use]
+    pub fn server_port(&self) -> (&str, u16) {
+        match self {
+            NodeEndpoint::Socks5(e) => (e.server.as_str(), e.port),
+            NodeEndpoint::Http(e) => (e.server.as_str(), e.port),
+            NodeEndpoint::Shadowsocks(e) => (e.server.as_str(), e.port),
+            NodeEndpoint::Trojan(e) => (e.server.as_str(), e.port),
+            NodeEndpoint::AnyTls(e) => (e.server.as_str(), e.port),
+            NodeEndpoint::Hysteria2(e) => (e.server.as_str(), e.port()),
+            NodeEndpoint::Vless(e) => (e.server.as_str(), e.port),
+            NodeEndpoint::Vmess(e) => (e.server.as_str(), e.port),
         }
     }
 
@@ -1083,7 +1050,6 @@ impl NodeEndpoint {
             Self::Hysteria2(n) => n.to_link(),
             Self::Vless(n) => n.to_link(),
             Self::Vmess(n) => n.to_link(),
-            Self::Unsupported { link, .. } => link.clone(),
         }
     }
 
@@ -1107,11 +1073,7 @@ impl NodeEndpoint {
     ///
     /// # Why this validates
     ///
-    /// This is the conversion path, so an unusable node is a defect rather than something to
-    /// carry along: rendering `ss://…` with a mistyped cipher as `method = "aes-128-grm"`
-    /// produces a block that `daer config validate` then rejects, i.e. the tool hands back a
-    /// broken file and says nothing. [`from_link`](Self::from_link) stays parse-only for the
-    /// subscription case, where "well formed and unsupported" must survive to be reported.
+    /// Validate all endpoint parameters before rendering the structured table.
     pub fn to_toml_node(&self) -> Result<String, String> {
         self.validate()?;
 
@@ -2287,9 +2249,9 @@ impl VmessNode {
 
 mod links;
 use links::{
-    encode_base64, format_host, json_escape, parse_node_uuid, percent_encode, redact_link,
-    ss_2022_key_len, validate_base64_len, validate_security, validate_ss_method,
-    validate_transport, vmess_cipher_name,
+    encode_base64, format_host, json_escape, parse_node_uuid, percent_encode, ss_2022_key_len,
+    validate_base64_len, validate_security, validate_ss_method, validate_transport,
+    vmess_cipher_name,
 };
 
 /// A `group.filter` entry: a predicate conjunction plus the values the selected
@@ -2660,13 +2622,22 @@ pub struct SniffConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub timeout: Option<TimeSpan>,
+    /// Whether an uncorroborated sniffed name may replace the flow's destination address when
+    /// dialing a proxy outbound.
+    ///
+    /// Fake-IP, unique DNS snooper hits, and sniffed names that disambiguate a DNS snooper
+    /// candidate set always supply the proxy dial authority. An uncorroborated sniffed name
+    /// (literal IP, DoH, REALITY decoy SNI, TLS ECH outer SNI, custom Host) is used for
+    /// routing only unless this is explicitly `true`. Only valid with `enabled = true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_destination: Option<bool>,
 }
 
 impl SniffConfig {
-    /// True when neither answer nor budget is present.
+    /// True when neither answer, budget, nor destination-override policy is present.
     #[must_use]
     pub const fn is_default(&self) -> bool {
-        self.enabled.is_none() && self.timeout.is_none()
+        self.enabled.is_none() && self.timeout.is_none() && self.override_destination.is_none()
     }
 }
 
@@ -2713,10 +2684,6 @@ pub struct Config {
     /// Defaults for every outbound TLS leg, with per-node overrides.
     pub tls: Tls,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[cfg_attr(
-        feature = "schema",
-        schemars(with = "Vec<crate::schema::mirror::Subscription>")
-    )]
     pub subscription: Vec<Subscription>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(
