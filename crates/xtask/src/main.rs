@@ -320,15 +320,16 @@ fn generate_schema(write: bool) {
     }
 }
 
-/// Runs `daer check --object` over the built object and the example configuration.
+/// Runs `daer check --object` over the built object and the minimal configuration.
 ///
 /// This is the unprivileged gate from ADR-0029, exercised the way a packaging script would:
-/// against the artifact on disk rather than against the test fixture in memory.
-fn run_preflight(root: &Path) -> Result<(), String> {
+/// against the artifact on disk rather than against the test fixture in memory. Pass `--release`
+/// to validate with the release binary without compiling a separate debug `daer-cli`.
+fn run_preflight(root: &Path, release: bool) -> Result<(), String> {
     let object = root.join("target/ebpf/datapath.bpf.o");
     if !object.is_file() {
         return Err(format!(
-            "{} is missing; run `cargo xtask ebpf` first (the CI suite builds it in the test              targets, not here)",
+            "{} is missing; run `cargo xtask ebpf` first (the CI suite builds it in the test targets, not here)",
             object.display()
         ));
     }
@@ -342,17 +343,25 @@ fn run_preflight(root: &Path) -> Result<(), String> {
     fs::write(&config, "schema = 6\n\nwan-interface = \"auto\"\n")
         .map_err(|error| format!("failed to write {}: {error}", config.display()))?;
 
-    let status = Command::new("cargo")
+    let prebuilt = root.join(if release {
+        "target/release/daer"
+    } else {
+        "target/debug/daer"
+    });
+    let mut cmd = if release && prebuilt.is_file() {
+        Command::new(&prebuilt)
+    } else {
+        let mut cargo = Command::new("cargo");
+        cargo.args(["run", "--locked", "--quiet", "--package", "daer-cli"]);
+        if release {
+            cargo.arg("--release");
+        }
+        cargo.arg("--");
+        cargo
+    };
+    let status = cmd
         .current_dir(root)
-        .args([
-            "run",
-            "--quiet",
-            "--package",
-            "daer-cli",
-            "--",
-            "check",
-            "--config",
-        ])
+        .args(["check", "--config"])
         .arg(&config)
         .arg("--object")
         .arg(&object)
@@ -592,8 +601,9 @@ fn main() {
             }
         }
         Some("preflight") => {
+            let release = args.any(|a| a == "--release");
             let root = workspace_root();
-            if let Err(error) = run_preflight(&root) {
+            if let Err(error) = run_preflight(&root, release) {
                 eprintln!("error: {error}");
                 std::process::exit(1);
             }
@@ -647,7 +657,7 @@ fn main() {
             );
             println!("    cargo xtask schema [--write]   Print or update daer.schema.json");
             println!(
-                "    cargo xtask preflight          Validate the built object and example config (no capability)"
+                "    cargo xtask preflight [--release]  Validate the built object and example config (no capability)"
             );
             println!(
                 "    cargo xtask install            Install binaries, datapath, and unit (--prefix/--destdir)"

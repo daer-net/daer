@@ -20,6 +20,10 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     uses: ./.github/workflows/ci.yml
@@ -46,6 +50,9 @@ jobs:
           version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
           if os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] != f"refs/tags/v{version}":
               raise SystemExit(f"tag does not match workspace version {version}")
+          plan_version = tomllib.loads(Path("packaging/daer.plan.toml").read_text())["version"]
+          if plan_version != version:
+              raise SystemExit(f"packaging/daer.plan.toml version {plan_version} != workspace version {version}")
           releases = re.findall(r"^## \[(\d[^\]]*)\]", Path("CHANGELOG.md").read_text(), re.M)
           if not releases or releases[0] != version:
               raise SystemExit(f"expected {version} at the top of the changelog")
@@ -83,71 +90,73 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # clang-15 is what Ubuntu 22.04 ships, and it is the compiler the committed headers
-      # must build with — `headers/bpf_helpers.h` redefines `offsetof`, which clang 15
-      # rejects inside `_Static_assert`. A release that builds only with a developer's newer
-      # clang is a release nobody can reproduce.
-      #
-      # `bpftool` is deliberately not installed: `cargo xtask ebpf` compiles against the
-      # vendored `ebpf/kern/headers`, and Ubuntu 22.04 has no `bpftool` package at all. The
-      # target host is where a BTF dump is needed, and `build-object.sh` does it there.
+      # Ubuntu 22.04 ships Clang 14 (older BPF toolchain), and `xtask ebpf` selects `-mcpu=v3`
+      # against the vendored `ebpf/kern/headers`. `bpftool` is intentionally not installed here;
+      # target hosts whose BTF differs rebuild via `build-object.sh`.
       - name: Install the build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang
           clang --version
-      - name: Generate the kernel ABI and the datapath object
+      - name: Build the datapath object and release binaries
         run: |
+          set -euo pipefail
           cargo run --locked --package xtask -- ebpf
-          # The release object is the one the packaged unit loads; validating it here means a
-          # release never publishes an object `daer check` would reject.
-          cargo run --locked --package xtask -- preflight
-      - name: Build the release binaries
-        run: cargo build --release --locked -p daer-cli -p daer-drb --bins
+          cargo build --release --locked -p daer-cli -p daer-drb --bins
+          # Validate the object with the release binary directly (avoids a separate debug build).
+          cargo run --locked --package xtask -- preflight --release
       - name: Install nextest for the DRB release checks
         if: matrix.arch == 'x86_64'
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.154
       - name: Verify DRB correctness, size and performance budgets
         if: matrix.arch == 'x86_64'
+        env:
+          DAER_DRB_BIN: target/release/daer-drb
         run: bash tests/fixtures/drb-budget.sh
-      - name: Package the artifacts
-        run: |
-          cargo run --locked --package xtask -- dist \
-            --out dist \
-            --version "${{ needs.version.outputs.value }}"
-      - name: Verify what was packaged
+      - name: Package, verify, and prove reproducibility
+        env:
+          VERSION: ${{ needs.version.outputs.value }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          cargo run --locked --package xtask -- dist --out dist --version "$VERSION"
+          cargo run --locked --package xtask -- dist --out dist-second --version "$VERSION"
+          ( cd dist && sha256sum daer* ) > /tmp/first.sums
+          ( cd dist-second && sha256sum daer* ) > /tmp/second.sums
+          diff -u /tmp/first.sums /tmp/second.sums
           cd dist
           ls -l
-          # The archive must contain the three paths the service unit and the operator
-          # instructions name; an archive missing one installs a daemon that cannot start.
-          tarball="$(ls daer-*-linux-gnu.tar.gz)"
+          tarballs=(daer-*-linux-gnu.tar.gz)
+          [[ ${#tarballs[@]} -eq 1 ]]
+          tarball="${tarballs[0]}"
           tar -tzf "$tarball" > /tmp/tarball.list
           grep -qx './usr/bin/daer' /tmp/tarball.list
           grep -qx './usr/bin/daer-drb' /tmp/tarball.list
           grep -qx './usr/lib/daer/datapath.bpf.o' /tmp/tarball.list
           grep -qx './usr/lib/systemd/system/daer.service' /tmp/tarball.list
-          # Extract and run the binaries this job just built: a truncated or wrongly packed
-          # tree is caught here rather than by the first user.
           mkdir -p /tmp/verify
           tar -C /tmp/verify -xzf "$tarball"
           /tmp/verify/usr/bin/daer version
           /tmp/verify/usr/bin/daer-drb --version
           /tmp/verify/usr/bin/daer check --config /tmp/verify/etc/daer/config.toml \
             --object /tmp/verify/usr/lib/daer/datapath.bpf.o
-          # Both binaries must name the version the archive is named for.
-          /tmp/verify/usr/bin/daer version | grep -F "daer ${{ needs.version.outputs.value }} " \
+          /tmp/verify/usr/bin/daer version | grep -F "daer $VERSION " \
             || { echo "::error::the built daer binary's version disagrees with the artifact name"; exit 1; }
-          /tmp/verify/usr/bin/daer-drb --version | grep -F "daer-drb ${{ needs.version.outputs.value }}" \
+          /tmp/verify/usr/bin/daer-drb --version | grep -F "daer-drb $VERSION" \
             || { echo "::error::the built daer-drb binary's version disagrees with the artifact name"; exit 1; }
           artifacts=("$tarball")
-          if [[ "${{ matrix.arch }}" == x86_64 ]]; then
-            artifacts+=("daer-datapath-${{ needs.version.outputs.value }}-src.tar.gz")
+          if [[ "$ARCH" == x86_64 ]]; then
+            src_tarball="daer-datapath-$VERSION-src.tar.gz"
+            mkdir -p /tmp/datapath-src
+            tar -C /tmp/datapath-src -xzf "$src_tarball"
+            test -x /tmp/datapath-src/build-object.sh
+            sh -n /tmp/datapath-src/build-object.sh
+            artifacts+=("$src_tarball")
           fi
-          sha256sum "${artifacts[@]}" > "SHA256SUMS-${{ matrix.arch }}"
+          sha256sum "${artifacts[@]}" > "SHA256SUMS-$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-${{ matrix.arch }}
@@ -191,7 +200,7 @@ jobs:
           mkdir baseline
           cd baseline
           archive="daer-$PREVIOUS-$ARCH-linux-gnu.tar.gz"
-          curl -fsSL --retry 3 --max-time 90 -o "$archive" \
+          curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --max-time 90 -o "$archive" \
             "https://github.com/daer-net/daer/releases/download/v$PREVIOUS/$archive"
           sha256sum --strict --check --ignore-missing ../tests/fixtures/previous-release.sha256
       - name: Upgrade and roll back on the disposable runner

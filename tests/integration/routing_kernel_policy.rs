@@ -601,7 +601,7 @@ fn outbound_ids_stay_inside_the_datapaths_window() {
 #[test]
 fn the_encoded_bytes_are_the_objects_layout() {
     let Some(object) = object() else {
-        eprintln!("skipping the object half: build it with `cargo xtask ebpf`");
+        eprintln!("skipped: build target/ebpf/datapath.bpf.o with `cargo xtask ebpf`");
         return;
     };
 

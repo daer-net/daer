@@ -78,10 +78,17 @@ fn device_exists(name: &str) -> bool {
 /// fail is not a control (ADR-0007).
 fn ip(args: &[&str]) -> Option<String> {
     let output = Command::new("ip").args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    if output.status.success() {
+        return Some(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    // On Linux, `ip route show table 2023` exits 2 with "FIB table does not exist"
+    // when no routes have ever been added to table 2023 — that IS a valid empty observation
+    // (and distinguishes an absent table from one a broken dry-run populated).
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("FIB table does not exist") {
+        return Some(String::new());
+    }
+    None
 }
 
 /// Compares a before/after reading, refusing to pass when the reading was never taken.
@@ -94,7 +101,7 @@ fn unchanged(before: &Option<String>, after: Option<String>, what: &str) {
         // `ip` is missing or the subcommand is unsupported. That is a skip with a reason,
         // not a pass: there is no observation to compare.
         (None, _) | (_, None) => eprintln!(
-            "skipped: cannot read {what} on this machine (is `ip` installed?);              the assertion for it did not run"
+            "skipped: cannot read {what} on this machine (is `ip` installed?); the assertion for it did not run"
         ),
     }
 }
@@ -103,7 +110,7 @@ fn unchanged(before: &Option<String>, after: Option<String>, what: &str) {
 fn a_dry_run_changes_no_system_state() {
     let object = workspace_root().join("target/ebpf/datapath.bpf.o");
     if !object.is_file() {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     }
     let (_dir, config) = config("state-changes");
@@ -149,7 +156,7 @@ fn a_dry_run_changes_no_system_state() {
 fn a_dry_run_reports_the_object_and_the_privilege_boundary() {
     let object = workspace_root().join("target/ebpf/datapath.bpf.o");
     if !object.is_file() {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     }
     let (_dir, config) = config("state-report");
@@ -200,7 +207,7 @@ fn daer_ebpf_capabilities_missing() -> bool {
             status
                 .lines()
                 .find(|line| line.starts_with("CapEff:"))
-                .and_then(|line| line["CapEff:".len()..].trim().parse::<u64>().ok())
+                .and_then(|line| u64::from_str_radix(line["CapEff:".len()..].trim(), 16).ok())
         })
         .unwrap_or(0);
     let required = (1 << 39) | (1 << 38) | (1 << 21) | (1 << 12);
@@ -212,7 +219,7 @@ fn daer_ebpf_capabilities_missing() -> bool {
 fn check_rejects_an_object_whose_func_info_drifted() {
     let object = workspace_root().join("target/ebpf/datapath.bpf.o");
     if !object.is_file() {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     }
     let (_dir, config) = config("state-funcinfo");

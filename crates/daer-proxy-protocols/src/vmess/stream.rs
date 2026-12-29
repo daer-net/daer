@@ -150,7 +150,8 @@ impl AsyncRead for ChunkStream {
 
             // Pull one whole chunk: the size prefix and the tag are part of the framing, so a
             // partial chunk cannot be handed upward.
-            let mut future = Box::pin(fill_chunk(&mut this.inner, this.cipher, &mut this.read));
+            let mut future =
+                std::pin::pin!(fill_chunk(&mut this.inner, this.cipher, &mut this.read));
             match future.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -186,7 +187,7 @@ impl AsyncWrite for ChunkStream {
         // remainder of a chunk that has already gone out.
         let take = buf.len().min(MAX_CHUNK);
         let payload = buf[..take].to_vec();
-        let mut future = Box::pin(write_chunk(
+        let mut future = std::pin::pin!(write_chunk(
             &mut this.inner,
             this.cipher,
             &mut this.write,
@@ -200,14 +201,12 @@ impl AsyncWrite for ChunkStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let mut future = Box::pin(this.inner.flush());
-        future.as_mut().poll(cx)
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let mut future = Box::pin(async move {
+        let mut future = std::pin::pin!(async move {
             // The terminating zero-length chunk is what tells the node the flow is complete, and a
             // `shutdown` that only closes the socket leaves it waiting for more. A node configured
             // with `no-termination-signal` expects the opposite, so the chunk is conditional.

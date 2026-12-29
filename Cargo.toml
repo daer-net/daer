@@ -167,6 +167,15 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+# `cargo test --release` / `cargo nextest run --release` (used by `tests/fixtures/drb-budget.sh`)
+# builds with the `bench` profile, which otherwise inherits `lto = "thin"` and `codegen-units = 1`
+# across the full `daer-tests` dependency graph. Keeping `opt-level = 3` while disabling LTO and
+# enabling parallel codegen cuts release-test compile time dramatically without distorting the
+# DRB latency budgets.
+[profile.bench]
+lto = false
+codegen-units = 16
+
 # A root-cause build is not the shipped build. It keeps line tables and unwinding so a panic
 # hook can capture a backtrace and the `FlowGuard`/RAII cleanup paths can run, at the cost of
 # size and a little speed. Use it when reproducing a production failure that has no useful

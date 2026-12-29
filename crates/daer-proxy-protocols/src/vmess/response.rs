@@ -139,7 +139,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ResponseHeaderStream<S> {
         if this.phase == Phase::Pending {
             // `read_header` is `async`; polling it as a future keeps the read cancel-safe (a
             // cancelled `read_exact` inside it would lose bytes, so the future is kept whole).
-            let mut future = Box::pin(read_header(&mut this.inner, &this.session));
+            let mut future = std::pin::pin!(read_header(&mut this.inner, &this.session));
             match future.as_mut().poll(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => {

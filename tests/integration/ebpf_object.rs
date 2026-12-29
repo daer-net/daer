@@ -39,7 +39,7 @@ fn parsed_object() -> Option<Object> {
 #[test]
 fn every_program_section_is_one_aya_parses() {
     let Some(path) = object_path() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     let bytes = std::fs::read(&path).expect("reads the compiled object");
@@ -58,7 +58,7 @@ fn every_program_section_is_one_aya_parses() {
 #[test]
 fn object_contains_every_map_we_reference() {
     let Some(object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     for name in daer_ebpf::names::map::ALL {
@@ -69,7 +69,7 @@ fn object_contains_every_map_we_reference() {
 #[test]
 fn the_listener_map_is_a_sockmap_with_fd_sized_values() {
     let Some(object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     let map = &object.maps[daer_ebpf::names::map::LISTEN_SOCKET];
@@ -101,7 +101,7 @@ fn the_listener_map_is_a_sockmap_with_fd_sized_values() {
 #[test]
 fn the_routing_tables_are_arrays_the_harness_can_address() {
     let Some(object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     for name in [
@@ -165,7 +165,7 @@ fn flow_state_maps_use_lru_eviction() {
     // uptime): flow-keyed state maps without a userspace janitor MUST use kernel-managed
     // LRU eviction rather than BPF_MAP_TYPE_HASH, which hard-fails with -E2BIG once full.
     let Some(object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     for name in [
@@ -191,7 +191,7 @@ fn flow_state_maps_use_lru_eviction() {
 #[test]
 fn object_contains_every_program_we_reference() {
     let Some(object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     for name in daer_ebpf::names::program::ALL {
@@ -266,7 +266,7 @@ fn assert_programs_survive_call_relocation(object: &mut Object, source: &str) {
 #[test]
 fn every_program_keeps_a_verifier_legal_func_info_after_linking() {
     let Some(mut object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     assert_programs_survive_call_relocation(&mut object, "compiled object");
@@ -275,7 +275,7 @@ fn every_program_keeps_a_verifier_legal_func_info_after_linking() {
 #[test]
 fn object_is_licensed_for_the_kernel() {
     let Some(object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
     // GPL-compatible helpers (bpf_loop, bpf_get_current_task) require this.
@@ -310,7 +310,7 @@ fn datapath_translation_unit_contains_no_logic_and_single_scratch_map() {
 
     // Only one per-CPU scratch map (`percpu_scratch_map`) may exist in the production object.
     let Some(object) = parsed_object() else {
-        eprintln!("skipping map check: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: map check needs target/ebpf/datapath.bpf.o; run `cargo xtask ebpf`");
         return;
     };
     let percpu_arrays: Vec<&str> = object
@@ -331,7 +331,7 @@ fn datapath_translation_unit_contains_no_logic_and_single_scratch_map() {
 #[test]
 fn core_relocations_are_present_and_apply_to_host_btf() {
     let Some(mut object) = parsed_object() else {
-        eprintln!("skipping: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
+        eprintln!("skipped: run `cargo xtask ebpf` to build target/ebpf/datapath.bpf.o");
         return;
     };
 
@@ -416,7 +416,7 @@ fn datapath_compiles_for_big_endian_bpfeb() {
         .output()
         .is_err()
     {
-        eprintln!("skipping: clang not installed");
+        eprintln!("skipped: clang not installed");
         return;
     }
 
@@ -464,7 +464,7 @@ fn datapath_compiles_against_host_btf_vmlinux_dump() {
             .output()
             .is_err()
     {
-        eprintln!("skipping: requires clang, bpftool, and /sys/kernel/btf/vmlinux");
+        eprintln!("skipped: requires clang, bpftool, and /sys/kernel/btf/vmlinux");
         return;
     }
 

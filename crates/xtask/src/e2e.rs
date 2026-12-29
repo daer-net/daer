@@ -18,23 +18,26 @@
 //! prevents mutation of host sysctls/routes/tables, and avoids conflicting with a running
 //! `daer.service`.
 //!
-//! The filter lists mirror `.github/workflows/ci.yml`; `gate_filters_match_ci_workflow` enforces
-//! parity so local privileged runs and CI never drift.
+//! The filter lists are the single source of truth shared by local privileged runs and CI
+//! (`ci.yml` invokes `cargo run --locked --package xtask -- e2e all`). `ci_delegates_to_xtask_e2e`
+//! enforces that CI never drifts back to duplicated filter lists.
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Privileged kernel datapath tests (mirrors the `kernel-datapath` CI job).
+/// Privileged kernel datapath tests (every `#[ignore]` kernel/datapath test).
 pub const KERNEL_TESTS: &[&str] = &[
     "ebpf_kernel::the_object_loads_and_verifies",
+    "ebpf_kernel::every_program_we_reference_is_in_the_object",
     "ebpf_kernel::a_tcx_program_attaches_to_loopback",
     "ebpf_kernel::cgroup_hooks_attach_to_the_unified_hierarchy",
+    "ebpf_datapath::every_case_is_complete",
     "ebpf_datapath::every_datapath_case_passes",
 ];
 
-/// Privileged ingress tests (mirrors the `e2e-ingress` CI job).
+/// Privileged ingress tests (transparent TCP/UDP, feedback, netns, DHCP, reload, live CLI).
 pub const INGRESS_TESTS: &[&str] = &[
     "control_transparent::",
     "control_transparent_udp4::",
@@ -295,6 +298,20 @@ fn line_reports_skip(line: &str) -> bool {
     line.contains("skipped: ")
 }
 
+fn line_reports_zero_tests(line: &str) -> bool {
+    line.contains("running 0 tests")
+}
+
+fn line_reports_passed_tests(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("test result: ok. ") else {
+        return false;
+    };
+    rest.split_whitespace()
+        .next()
+        .and_then(|count| count.parse::<usize>().ok())
+        .is_some_and(|count| count > 0)
+}
+
 fn run_privileged_gate(
     label: &str,
     binary: &Path,
@@ -357,14 +374,24 @@ fn run_privileged_gate(
     let stdout = child.stdout.take().ok_or("child stdout missing")?;
     let stderr = child.stderr.take().ok_or("child stderr missing")?;
     let saw_skip = AtomicBool::new(false);
+    let saw_zero_tests = AtomicBool::new(false);
+    let saw_passed = AtomicBool::new(false);
 
     let status = std::thread::scope(|scope| -> Result<std::process::ExitStatus, String> {
         let skip_ref = &saw_skip;
+        let zero_ref = &saw_zero_tests;
+        let passed_ref = &saw_passed;
         let out_thread = scope.spawn(move || {
             let mut out = std::io::stdout().lock();
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if line_reports_skip(&line) {
                     skip_ref.store(true, Ordering::Relaxed);
+                }
+                if line_reports_zero_tests(&line) {
+                    zero_ref.store(true, Ordering::Relaxed);
+                }
+                if line_reports_passed_tests(&line) {
+                    passed_ref.store(true, Ordering::Relaxed);
                 }
                 let _ = writeln!(out, "{line}");
             }
@@ -374,6 +401,9 @@ fn run_privileged_gate(
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if line_reports_skip(&line) {
                     skip_ref.store(true, Ordering::Relaxed);
+                }
+                if line_reports_zero_tests(&line) {
+                    zero_ref.store(true, Ordering::Relaxed);
                 }
                 let _ = writeln!(err, "{line}");
             }
@@ -393,6 +423,11 @@ fn run_privileged_gate(
     if saw_skip.load(Ordering::Relaxed) {
         return Err(format!(
             "privileged {label} gate printed `skipped: `; a skipped test is not coverage (ADR-0007)"
+        ));
+    }
+    if saw_zero_tests.load(Ordering::Relaxed) || !saw_passed.load(Ordering::Relaxed) {
+        return Err(format!(
+            "privileged {label} gate matched zero tests; refusing a green run with no execution (ADR-0007)"
         ));
     }
     Ok(())
@@ -456,19 +491,32 @@ mod tests {
     }
 
     #[test]
-    fn gate_filters_match_ci_workflow() {
+    fn zero_test_and_pass_detectors_guard_against_empty_filters() {
+        assert!(line_reports_zero_tests("running 0 tests"));
+        assert!(!line_reports_zero_tests("running 6 tests"));
+        assert!(line_reports_passed_tests(
+            "test result: ok. 15 passed; 0 failed; 2 ignored; 0 measured; 73 filtered out"
+        ));
+        assert!(!line_reports_passed_tests(
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 90 filtered out"
+        ));
+        assert!(!line_reports_passed_tests(
+            "test result: FAILED. 14 passed; 1 failed"
+        ));
+    }
+
+    #[test]
+    fn ci_delegates_privileged_e2e_to_xtask() {
         let ci_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
             .expect("workspace root")
             .join(".github/workflows/ci.yml");
         let ci = std::fs::read_to_string(&ci_path).expect("read ci.yml");
-        for filter in KERNEL_TESTS.iter().chain(INGRESS_TESTS.iter()) {
-            assert!(
-                ci.contains(filter),
-                "xtask e2e filter {filter:?} is missing from .github/workflows/ci.yml; \
-                 keep local and CI gates in sync"
-            );
-        }
+        assert!(
+            ci.contains("xtask -- e2e all"),
+            ".github/workflows/ci.yml must delegate privileged gates to `xtask -- e2e all` \
+             so local and CI filter lists stay a single source of truth"
+        );
     }
 }

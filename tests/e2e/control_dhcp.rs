@@ -31,8 +31,8 @@
 //! This creates named network namespaces and a real veth pair, runs `dnsmasq` and
 //! `busybox udhcpc`, and attaches the eBPF datapath. It is gated on `DAER_NETNS_TEST=1` and
 //! skips with a named reason when the host cannot provide the tools or the capability. The
-//! privileged `e2e-ingress` job sets the variable and fails on a `skipped: ` line, so a
-//! missing tool cannot masquerade as coverage (ADR-0007).
+//! privileged `e2e` job runs via `cargo xtask e2e`, which sets the variable and fails on a
+//! `skipped: ` line, so a missing tool cannot masquerade as coverage (ADR-0007).
 
 use std::fs;
 use std::io::{BufRead, BufReader};

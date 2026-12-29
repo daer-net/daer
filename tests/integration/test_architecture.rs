@@ -121,7 +121,15 @@ fn runtime_skips_use_the_marker_checked_by_privileged_gates() {
     let unrecognized = |line: &str| line.contains("\"skipping") || line.contains("\"skipped ");
     assert!(unrecognized(r#"eprintln!("skipping: no capability")"#));
     assert!(!unrecognized(r#"eprintln!("skipped: no capability")"#));
-    for file in rust_files(&workspace_path("tests/e2e")) {
+    let mut files = rust_files(&workspace_path("tests/e2e"));
+    files.extend(rust_files(&workspace_path("tests/integration")));
+    for file in files {
+        if file
+            .file_name()
+            .is_some_and(|n| n == "test_architecture.rs")
+        {
+            continue;
+        }
         let text = fs::read_to_string(&file).expect("read fixture");
         for line in text.lines() {
             assert!(
@@ -172,6 +180,8 @@ fn ci_builds_and_verifies_the_release_artifacts() {
         fs::read_to_string(workspace_path(CI_WORKFLOW)).expect("CI workflow is readable");
     for needle in [
         "workflow_call:",
+        "xtask -- e2e all",
+        "xtask -- preflight",
         "sudo sh tests/fixtures/delivery.sh",
         "package:",
         "-- dist",
@@ -181,7 +191,7 @@ fn ci_builds_and_verifies_the_release_artifacts() {
     ] {
         assert!(
             workflow.contains(needle),
-            "the `package` CI job does not contain {needle:?}; the artifact layer is ungated"
+            "the CI workflow does not contain {needle:?}; the layer or artifact gate is missing"
         );
     }
     let release = fs::read_to_string(workspace_path(".github/workflows/release.yml"))
@@ -189,6 +199,7 @@ fn ci_builds_and_verifies_the_release_artifacts() {
     for needle in [
         "tags: [\"v*\"]",
         "-- dist",
+        "packaging/daer.plan.toml",
         "softprops/action-gh-release",
         "uses: ./.github/workflows/ci.yml",
         "needs: [version, verify]",

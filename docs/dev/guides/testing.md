@@ -29,8 +29,8 @@ crate owns its unit tests, and every skip has an owner.**
 | :--- | :--- | :--- | :--- | :--- |
 | **L1 unit** | Does this function obey its contract, including its error paths? | `crates/*/src/**` | `cargo nextest run --workspace -E 'kind(lib) + kind(bin)'` | `test` job |
 | **L1 doc** | Do the examples an operator copies actually compile? | rustdoc fences | `cargo test --workspace --doc` | `test` job |
-| **L2 integration** | Do the real components compose across their seam? | `tests/integration/` | `cargo nextest run --workspace -E 'binary(integration)'` | `integration` job |
-| **L3 E2E** | Does a real process, a real redirect, and the real kernel produce the client-visible result? | `tests/e2e/` | `cargo nextest run --workspace -E 'binary(e2e)'` | `kernel-datapath`, `e2e-ingress`, `ebpf-object` jobs |
+| **L2 integration** | Do the real components compose across their seam, and does the built eBPF object satisfy the ABI? | `tests/integration/` | `cargo nextest run --workspace -E 'binary(integration)'` | `integration` job |
+| **L3 E2E** | Does a real process, a real redirect, and the real kernel produce the client-visible result? | `tests/e2e/` | `cargo xtask e2e` / `cargo nextest run --workspace -E 'binary(e2e)'` | `e2e` job |
 | **L4 artifact** | Does the thing a user downloads install and start? | `cargo xtask dist` output | `cargo xtask dist --out dist` | `package` job, and `release` on a tag |
 | **Soak / delivery** | Does it survive sustained traffic and a real node? | `scripts/delivery-check.sh` + site config | `sudo scripts/delivery-check.sh` | release gate, not per-PR |
 
@@ -287,14 +287,12 @@ separately when upgrading the fixtures.
 
 | Job | Layer | What it proves |
 | :--- | :--- | :--- |
-| `lint` | Automation | actionlint checks workflows and embedded shell, ShellCheck checks tracked shell scripts |
+| `lint` | Automation | actionlint checks workflows and embedded shell, ShellCheck checks tracked shell scripts, `py_compile` and fixture controls check tracked Python scripts |
 | `supply-chain` | Dependencies | cargo-deny checks advisories, licenses, bans and sources |
-| `package` | L4 | installed binaries and configuration work and repeat packaging produces identical archives |
-| `test` | L1 + doc | unit tests and doctests pass |
-| `integration` | L2 | real components compose over loopback; the test architecture audit runs here |
-| `kernel-datapath` | L3 | object loads, TCX attaches, in-kernel datapath cases, Xray and Hysteria 2 interop |
-| `e2e-ingress` | L3 | transparent TCP/IPv4/UDP4/UDP6, private ingress lifecycle, `SIGHUP` reload |
-| `ebpf-object` | L3 | the built object satisfies the ABI and the unprivileged preflight |
+| `test` | L1 + doc | netune provenance, rustfmt, ABI/events/incident checks, strict Clippy, unit tests, harness self-checks, and doctests pass |
+| `integration` | L2 + ABI | real components compose over loopback, the compiled eBPF object satisfies ABI/CO-RE/BTF checks with zero skips, unprivileged preflight passes, and the test architecture audit runs here |
+| `e2e` | L3 | builds once via `cargo xtask e2e all` (verifier, TCX, cgroup hooks, in-kernel datapath cases, transparent TCP/UDP4/UDP6, feedback, netns lifecycle, DHCP, live CLI, `SIGHUP`), Xray and Hysteria 2 protocol interop, and isolated REALITY delivery/readiness/crash recovery |
+| `package` | L4 | installed binaries and configuration work, `build-object.sh` parses cleanly, and repeat packaging produces identical archives |
 
 A green `test` job alone is not a delivery claim. The release gate remains
 [Production Readiness](../production-readiness.md).
@@ -408,7 +406,7 @@ pass condition.
 
 ## UDP rejection through the real redirect
 
-The `e2e-ingress` job and `cargo xtask e2e ingress` run [the isolated fixture](../../../tests/fixtures/udp_feedback.sh).
+The `e2e` job and `cargo xtask e2e ingress` run [the isolated fixture](../../../tests/fixtures/udp_feedback.sh).
 After building the daemon, object and E2E binary, pass the executable printed by
 `cargo test --test e2e --no-run` as the sole argument to
 `sudo sh tests/fixtures/udp_feedback.sh`. Use a disposable Linux runner with
@@ -479,7 +477,8 @@ the publisher's identity.
 
 The [lab](../../../tests/fixtures/delivery.sh) accepts `--sample` for one minute
 or `--soak` for 24 hours after the burst. Each adds one local Vision exchange
-per second and a quiet drain. CI runs the minute sample. The long synthetic
+per second and a quiet drain. CI runs the burst on pull requests and the minute
+sample on `main`, releases, and manual dispatch. The long synthetic
 run checks repeatability on a dedicated machine. Its workload cannot qualify a
 site with a different traffic mix.
 
