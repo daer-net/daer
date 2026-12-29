@@ -7,7 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-## [0.1.12] - 2026-12-29
+## [0.1.13] - 2026-12-29
+
+This release includes the changes from the unpublished v0.1.12 tag.
+
+### Changed
+
+- Streamlined CI from 8 jobs (6 Rust builds) to 6 jobs (4 Rust builds): folded
+  `ebpf-object` into `integration` with zero-skip enforcement across
+  `ebpf_object::`, `cli_preflight::`, and `routing_kernel_policy::`, and merged
+  `kernel-datapath` and `e2e-ingress` into one `e2e` job delegating directly to
+  `cargo run --locked --package xtask -- e2e all`.
+- Hardened CI and release gates: pinned `cargo-nextest@0.9.154`, added Python
+  syntax checks (`py_compile`) in `lint`, enforced `packaging/daer.plan.toml`
+  version parity and artifact reproducibility in `release.yml`, added
+  `xtask preflight --release` and `[profile.bench]` to cut release build time,
+  and guarded `xtask e2e` against empty filter matches (`running 0 tests`).
+
+### Fixed
+
+- Resolved five Rust 1.101 `clippy::unnecessary_box_pin` errors in VMess stream
+  and response handling using `std::pin::pin!` and direct `poll_flush` forwarding.
+- Fixed `cli_preflight::a_dry_run_changes_no_system_state` to recognize an absent
+  Linux routing table 2023 (`FIB table does not exist`) as a valid empty
+  observation and parse `/proc/self/status` `CapEff` in hexadecimal.
+
+## Unpublished tag v0.1.12 - 2026-12-29
 
 ### Added
 
