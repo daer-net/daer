@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.1.12] - 2026-12-29
+
+### Added
+
+- [Subscription admission hardening](docs/adr/0062-subscription-admission.md),
+  [local `netune` worktree provenance guards](docs/adr/0063-local-netune-worktree.md),
+  and [isolated KVM VM verification](docs/adr/0064-isolated-verification.md)
+  (`cargo xtask e2e vm`), along with UDP-DNS QUIC health probes.
+- [Sniff versus dial authority separation](docs/adr/0065-sniff-dial-authority.md):
+  destination rewriting requires Fake-IP, unique DNS snooper, DNS-corroborated
+  sniffing, or explicit `[routing.sniff] override-destination = true`, keeping
+  uncorroborated sniffed names for routing only.
+- [Arc-shared zero-copy rule indices and parallel asset loading](docs/adr/0067-shared-zero-copy-rule-indices.md):
+  `DomainTable` and `IpIndex` are `Arc`-backed, DRB records decode directly into
+  the arena, CIDR decomposition is deferred via `OnceLock`, and parallel DRB
+  decoding overlaps subscription resolution.
+
+### Changed
+
+- Updated `netune` workspace dependencies from `v0.2.1` to `v0.3.0`, aligning
+  Hysteria 2 QUIC imports with top-level `netune_quic::{Connection, RecvStream, SendStream}`,
+  reusing `netune_quic::wire::varint` instead of a duplicate local codec,
+  preserving structured `QuicError` / `NetError::StreamReset` and WebSocket I/O
+  error kinds, and adopting `OwnedTlsStream::resumed()`, `Alpn::from_name`,
+  `Fidelity::l0()`, and `TlsRouterConnector::platform_default`.
+- [Fast transparent teardown and single-pass startup](docs/adr/0066-fast-transparent-shutdown.md):
+  `--shutdown-timeout` now defaults to `0`, startup eliminates the `gen1 -> gen2`
+  rebuild via `CompiledRouting` and `BoundListeners`, `PreparedIngress` unifies
+  `daer0ns` creation and `table 2023` setup, and teardown removes subprocesses
+  using TCX fd-owned links, `RTM_DELLINK`, and `umount2(MNT_DETACH)`.
+
+### Fixed
+
+- Kernel eBPF `SO_MARK` precedence (`[INV-MARK-01]`): `pid_is_control_plane()`
+  checks exact `PARAM.socket_mark` before `cookie_pid_map` PID lookup so a
+  running daemon cannot capture privileged `SO_MARK`-bearing probes.
+
 ## [0.1.11] - 2026-12-24
 
 This release includes the changes from the unpublished v0.1.10 tag.

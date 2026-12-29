@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "daer-cli"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "daer-config"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "daer-primitives",
  "glob",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "daer-control"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "daer-dns"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bytes",
  "daer-config",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "daer-drb"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "clap",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "daer-ebpf"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aya",
  "aya-obj",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "daer-observe"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fastrand",
  "tracing",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "daer-outbound"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "daer-config",
  "daer-observe",
@@ -677,11 +677,11 @@ dependencies = [
 
 [[package]]
 name = "daer-primitives"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "daer-proxy-protocols"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "daer-relay"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "daer-observe",
  "etherparse",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "daer-routing"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "daer-config",
  "daer-ebpf",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "daer-rule-ast"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -754,7 +754,7 @@ dependencies = [
 
 [[package]]
 name = "daer-sniff"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "daer-tests"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1236,8 +1236,8 @@ dependencies = [
 
 [[package]]
 name = "netune"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "base64",
  "brotli",
@@ -1262,13 +1262,13 @@ dependencies = [
 
 [[package]]
 name = "netune-egress"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 
 [[package]]
 name = "netune-http1"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "bytes",
  "http",
@@ -1277,8 +1277,8 @@ dependencies = [
 
 [[package]]
 name = "netune-http3"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "bytes",
  "http",
@@ -1290,8 +1290,8 @@ dependencies = [
 
 [[package]]
 name = "netune-io"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "netune-trace",
  "tokio",
@@ -1299,8 +1299,8 @@ dependencies = [
 
 [[package]]
 name = "netune-quic"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -1315,8 +1315,8 @@ dependencies = [
 
 [[package]]
 name = "netune-tls"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "aws-lc-rs",
  "aws-lc-sys 0.45.0",
@@ -1331,20 +1331,19 @@ dependencies = [
 
 [[package]]
 name = "netune-trace"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "netune-ws"
-version = "0.2.1"
-source = "git+https://github.com/ming2k/netune.git?tag=v0.2.1#9be5585d3a1af17d76653095b2464a601421989a"
+version = "0.3.0"
+source = "git+https://github.com/ming2k/netune.git?tag=v0.3.0#6bf191dc46a2ac7d078c5bf325d4637da86ef420"
 dependencies = [
  "base64",
  "bytes",
- "http",
 ]
 
 [[package]]
@@ -1973,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.1.11"
+version = "0.1.12"
 
 [[package]]
 name = "thiserror"
@@ -2496,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "serde",
  "toml",
