@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.1.14] - 2026-12-29
+
+### Added
+
+- [Unified local Unix-socket IPC plane (`daer-ipc`, ADR-0068)](docs/adr/0068-unified-local-ipc-plane.md)
+  and system invariant `[INV-IPC-01]`:
+  - Layer 1 wire-contract crate `crates/daer-ipc` defining versioned NDJSON v1
+    envelopes, method scopes, error codes, views, and `StatusSnapshot` types
+    (with optional `schema` feature).
+  - Read-only monitoring and streaming methods (`system.info`, `status.snapshot`
+    with real-time TCP byte counters, `nodes.list` with candidate health,
+    `groups.list`, `elections.list`, `rules.list` with userspace hit counts,
+    `assets.status`, `flows.list`, `route.explain`, `subscribe.metrics`,
+    `subscribe.events`).
+  - Audited read-write control methods on `/run/daer/admin.sock` (`election.set`,
+    `election.reset`, config-scoped `election.probe`, `flows.close`, and
+    single-flight synchronous `daemon.reload`).
+  - Opt-in read-only socket group delegation (`DAER_STATUS_GROUP`) alongside
+    `DAER_ADMIN_GROUP` with least-privilege `/run/daer` traversal permissions.
+
+### Changed
+
+- Retired `/run/daer/control.sock` and the legacy `"snapshot\n"` command in favor
+  of `/run/daer/status.sock` and `/run/daer/admin.sock` speaking NDJSON v1.
+  Updated `daer status`, `daer elect`, `install/daer.service`, `scripts/soak.py`,
+  `tests/fixtures/readiness.py`, `tests/fixtures/lifecycle.sh`, and reference docs.
+
 ## [0.1.13] - 2026-12-29
 
 This release includes the changes from the unpublished v0.1.12 tag.
