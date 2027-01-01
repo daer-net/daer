@@ -1,5 +1,12 @@
 # Develop daer with a sibling netune
 
+Keep machine-specific paths in `.cargo/config.local.toml` in the linked
+worktree. The shared `.cargo/local.toml.example` is a setup template.
+When upgrading, preserve any edits to the old template in the ignored
+copy before pulling. Check `git check-ignore -v .cargo/config.local.toml`
+and review `git diff --cached -- .cargo Cargo.lock` before promoting changes
+to `main`.
+
 Use Python 3.11 or newer and the [build prerequisites](build-and-run.md).
 The release graph is checked independently in CI. The development graph uses
 the sibling checkout at `../netune` relative to `daer-local`.
@@ -25,7 +32,7 @@ Each worktree requires its own `target/`. Keep `CARGO_TARGET_DIR` and
 `CARGO_BUILD_BUILD_DIR` unset unless they resolve to that directory.
 
 The tracked [Cargo configuration](../../../.cargo/config.toml) retains the xtask
-alias. Setup copies [the template](../../../.cargo/netune-local.toml) to the
+alias. Setup copies [the template](../../../.cargo/local.toml.example) to the
 ignored local include only if absent. It allows Cargo to resolve a working lock
 on `local` only. Compare any stale include with the template, review changes
 and refresh it explicitly. Keep this lock unstaged. Never hide it with index flags.

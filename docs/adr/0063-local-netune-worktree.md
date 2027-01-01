@@ -25,7 +25,7 @@ graph. Matching package versions alone cannot establish the source of a build.
 
 The primary checkout pins the netune Git tag and exact lock revision. A linked
 worktree on `local` consumes the same manifests and an ignored Cargo include.
-[The patch template](../../.cargo/netune-local.toml) covers every resolved netune
+[The patch template](../../.cargo/local.toml.example) covers every resolved netune
 package. Each checkout owns its target, working lock, credentials and cache.
 The local lock remains unstaged. A locked metadata check verifies every package
 path or the common tagged revision. CI always checks the release graph.

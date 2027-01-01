@@ -12,7 +12,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 NETUNE = ROOT.parent / "netune"
-TEMPLATE = ROOT / ".cargo/netune-local.toml"
+TEMPLATE = ROOT / ".cargo/local.toml.example"
 OVERRIDE = ROOT / ".cargo/config.local.toml"
 UPSTREAM = "https://github.com/ming2k/netune.git"
 

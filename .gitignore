@@ -32,3 +32,7 @@ __pycache__/
 .idea/
 .DS_Store
 .cargo/config.local.toml
+
+# Worktree-specific Cargo overrides
+/.cargo/local.toml
+/.cargo/netune-local.toml
